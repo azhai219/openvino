@@ -346,7 +346,9 @@ static dnnl::inner_product_forward::primitive_desc createDescriptorInternal(cons
 
         // dynamic quantization with symmetric quantized weights needs unsigned weights
         uint64_t dynQuantGroupSize = 0;
-        attr.get_src_dyn_quant_params(dynQuantGroupSize);
+        // TODO: Migrate the legacy oneDNN source dynamic quantization query API.
+        // attr.get_src_dyn_quant_params(dynQuantGroupSize);
+        OPENVINO_THROW("Legacy oneDNN source dynamic quantization query (get_src_dyn_quant_params) is not implemented");
         if (dynQuantGroupSize > 0) {
             if (wdt == dnnl::memory::data_type::s8) {
                 wdt = memory::data_type::u8;

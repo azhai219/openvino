@@ -831,38 +831,44 @@ void DnnlPostOpsComposer::appendDecompressionZeroPoints(const MemoryCPtr& zero_p
 }
 
 void DnnlPostOpsComposer::appendDecompressionScalesLegacy(const MemoryCPtr& scales_ptr,
-                                                          bool needTranspose,
-                                                          ov::element::Type dstPrecision) {
+                                                          bool /*needTranspose*/,
+                                                          ov::element::Type /*dstPrecision*/) {
     if (scales_ptr == nullptr) {
         return;
     }
 
-    auto scalesMem = prepackDecompressionParams(scales_ptr, needTranspose, dstPrecision, engine);
-    attr.set_scales_dims(DNNL_ARG_WEIGHTS,
-                         DnnlExtensionUtils::convertToDnnlDims(scalesMem->getStaticDims()),
-                         DnnlExtensionUtils::ElementTypeToDataType(dstPrecision));
-    cpuArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] = std::move(scalesMem);
-    dnnlArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] =
-        cpuArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS]->getPrimitive();
+    // TODO: Migrate the legacy oneDNN weight decompression scales API.
+    // auto scalesMem = prepackDecompressionParams(scales_ptr, needTranspose, dstPrecision, engine);
+    // attr.set_scales_dims(DNNL_ARG_WEIGHTS,
+    //                      DnnlExtensionUtils::convertToDnnlDims(scalesMem->getStaticDims()),
+    //                      DnnlExtensionUtils::ElementTypeToDataType(dstPrecision));
+    // cpuArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] = std::move(scalesMem);
+    // dnnlArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] =
+    //     cpuArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS]->getPrimitive();
+    OPENVINO_THROW("Legacy oneDNN weight decompression scales (set_scales_dims) are not implemented");
 }
 
 void DnnlPostOpsComposer::appendDecompressionZeroPointsLegacy(const MemoryCPtr& zero_points_ptr,
-                                                              bool needTranspose,
-                                                              ov::element::Type dstPrecision) {
+                                                              bool /*needTranspose*/,
+                                                              ov::element::Type /*dstPrecision*/) {
     if (zero_points_ptr == nullptr) {
         return;
     }
 
-    auto zeroPointsMem = prepackDecompressionParams(zero_points_ptr, needTranspose, dstPrecision, engine);
-    attr.set_zero_points_dims(DNNL_ARG_WEIGHTS,
-                              DnnlExtensionUtils::convertToDnnlDims(zeroPointsMem->getStaticDims()),
-                              DnnlExtensionUtils::ElementTypeToDataType(dstPrecision));
-    cpuArgs[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zeroPointsMem;
-    dnnlArgs[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zeroPointsMem->getPrimitive();
+    // TODO: Migrate the legacy oneDNN weight decompression zero points API.
+    // auto zeroPointsMem = prepackDecompressionParams(zero_points_ptr, needTranspose, dstPrecision, engine);
+    // attr.set_zero_points_dims(DNNL_ARG_WEIGHTS,
+    //                           DnnlExtensionUtils::convertToDnnlDims(zeroPointsMem->getStaticDims()),
+    //                           DnnlExtensionUtils::ElementTypeToDataType(dstPrecision));
+    // cpuArgs[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zeroPointsMem;
+    // dnnlArgs[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zeroPointsMem->getPrimitive();
+    OPENVINO_THROW("Legacy oneDNN weight decompression zero points (set_zero_points_dims) are not implemented");
 }
 
-void DnnlPostOpsComposer::setDynamicQuantizationParams(uint64_t groupSize) {
-    attr.set_src_dyn_quant_params(groupSize);
+void DnnlPostOpsComposer::setDynamicQuantizationParams(uint64_t /*groupSize*/) {
+    // TODO: Migrate the legacy oneDNN source dynamic quantization API.
+    // attr.set_src_dyn_quant_params(groupSize);
+    OPENVINO_THROW("Legacy oneDNN source dynamic quantization (set_src_dyn_quant_params) is not implemented");
 }
 
 void DnnlPostOpsComposer::appendAttrPostOpsLegacy(const ActivationPostOp& postOp) {

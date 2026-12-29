@@ -102,7 +102,9 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
     }
 
     if (key.src_dyn_quant_group_size > 0) {
-        m_attr.set_src_dyn_quant_params(key.src_dyn_quant_group_size);
+        // TODO: Migrate the legacy oneDNN source dynamic quantization API.
+        // m_attr.set_src_dyn_quant_params(key.src_dyn_quant_group_size);
+        OPENVINO_THROW("Legacy oneDNN source dynamic quantization (set_src_dyn_quant_params) is not implemented");
     }
 
     m_input_md = src_md;
@@ -152,17 +154,21 @@ void InnerProduct::exec(size_t arg_set, void* src, void* dst, void* weight, void
     m_prim.execute(m_stream, args);
 }
 
-void InnerProduct::init_w_scales(const VectorDims& scale_shape) {
-    constexpr auto data_type = dnnl::memory::data_type::f32;
-    const auto scale_dims = DnnlExtensionUtils::convertToDnnlDims(scale_shape);
-    m_attr.set_scales_dims(DNNL_ARG_WEIGHTS, scale_dims, data_type);
-    m_scale_md = dnnl::memory::desc(scale_dims, data_type, dnnl::memory::format_tag::ba);
+void InnerProduct::init_w_scales(const VectorDims& /*scale_shape*/) {
+    // TODO: Migrate the legacy oneDNN weight decompression scales API.
+    // constexpr auto data_type = dnnl::memory::data_type::f32;
+    // const auto scale_dims = DnnlExtensionUtils::convertToDnnlDims(scale_shape);
+    // m_attr.set_scales_dims(DNNL_ARG_WEIGHTS, scale_dims, data_type);
+    // m_scale_md = dnnl::memory::desc(scale_dims, data_type, dnnl::memory::format_tag::ba);
+    OPENVINO_THROW("Legacy oneDNN weight decompression scales (set_scales_dims) are not implemented");
 }
 
-void InnerProduct::init_w_zp(const VectorDims& zp_shape, dnnl::memory::data_type data_type) {
-    const auto zp_dims = DnnlExtensionUtils::convertToDnnlDims(zp_shape);
-    m_attr.set_zero_points_dims(DNNL_ARG_WEIGHTS, zp_dims, data_type);
-    m_zp_md = dnnl::memory::desc(zp_dims, data_type, dnnl::memory::format_tag::ba);
+void InnerProduct::init_w_zp(const VectorDims& /*zp_shape*/, dnnl::memory::data_type /*data_type*/) {
+    // TODO: Migrate the legacy oneDNN weight decompression zero points API.
+    // const auto zp_dims = DnnlExtensionUtils::convertToDnnlDims(zp_shape);
+    // m_attr.set_zero_points_dims(DNNL_ARG_WEIGHTS, zp_dims, data_type);
+    // m_zp_md = dnnl::memory::desc(zp_dims, data_type, dnnl::memory::format_tag::ba);
+    OPENVINO_THROW("Legacy oneDNN weight decompression zero points (set_zero_points_dims) are not implemented");
 }
 
 std::unordered_map<int, dnnl::memory> InnerProduct::make_args() const {

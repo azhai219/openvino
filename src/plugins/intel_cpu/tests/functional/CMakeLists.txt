@@ -33,7 +33,8 @@ if(OV_CPU_WITH_DNNL)
     list(APPEND CPU_UTILS_LINK_LIBRARIES dnnl)
     list(APPEND CPU_UTILS_INCLUDE_PATHS
         $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/src
-        $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party)
+        $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party
+        $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party/xbyak)
     if(AARCH64)
         list(APPEND CPU_UTILS_INCLUDE_PATHS $<TARGET_PROPERTY:dnnl,INCLUDE_DIRECTORIES>)
     endif()
@@ -45,6 +46,11 @@ target_link_libraries(cpuUtils PRIVATE ${CPU_UTILS_LINK_LIBRARIES})
 target_include_directories(cpuUtils PRIVATE ${CPU_UTILS_INCLUDE_PATHS})
 
 set(INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/src)
+if(OV_CPU_WITH_DNNL)
+    # oneDNN's private ISA headers require its matching Xbyak, not the runtime's version.
+    list(APPEND INCLUDES
+        $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party/xbyak)
+endif()
 set(DEPENDENCIES openvino_intel_cpu_plugin openvino_template_extension)
 set(LINK_LIBRARIES funcSharedTests cpuUtils openvino::snippets ov_snippets_models openvino::reference)
 

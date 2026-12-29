@@ -5,7 +5,6 @@
 #include "common/verbose.hpp"
 
 #include <node.h>
-#include <oneapi/dnnl/dnnl.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -13,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <oneapi/dnnl/dnnl.hpp>
 #include <sstream>
 #include <string>
 #include <utility>

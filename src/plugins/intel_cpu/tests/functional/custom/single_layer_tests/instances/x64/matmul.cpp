@@ -31,6 +31,9 @@ const std::vector<ShapeRelatedParams> IS_x64 = {
 
 std::vector<fusingSpecificParams> fusingParamsSet2D_nightly {
         fusingRelu,
+    fusingBiasGelu,
+    fusingReluScaleShift,
+    fusingElu,
 #ifndef OV_CPU_WITH_MLAS
         fusingScaleShift, //covered by MLAS
 #endif
@@ -1019,6 +1022,10 @@ INSTANTIATE_TEST_SUITE_P(nightly_FC_2D_BF16, MatMulLayerCPUTest, testParams2DBF1
 INSTANTIATE_TEST_SUITE_P(nightly_FC_2D_FP16, MatMulLayerCPUTest, testParams2DFP16_nightly, MatMulLayerCPUTest::getTestCaseName);
 
 std::vector<fusingSpecificParams> fusingParamsSet3D_smoke {
+    fusingRelu,
+    fusingBiasGelu,
+    fusingPReluPerTensor,
+    fusingPReluPerChannel,
 // The following three patterns are convered by MLAS test
 #ifndef OV_CPU_WITH_MLAS
         emptyFusingSpec,
@@ -1070,6 +1077,16 @@ const auto testParams3DFP16_smoke = ::testing::Combine(fullyConnectedParams3DFP1
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_BF16, MatMulLayerCPUTest, testParams3DBF16_smoke, MatMulLayerCPUTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_FP16, MatMulLayerCPUTest, testParams3DFP16_smoke, MatMulLayerCPUTest::getTestCaseName);
 
+// Reuse MatMulLayerCPUTest for the rank-4 shared-weight coverage gap. Only scalar
+// post-ops are fused here: FC's legacy per-channel fusing axis is not the last axis
+// at rank 4, and FakeQuantize::isSupportedOperation rejects per-channel axis 3.
+const std::vector<ShapeRelatedParams> f32SharedWeightsRank4Shapes = {
+    {static_shapes_to_test_representation({{2, 3, 5, 17}, {17, 7}}), {false, false}},
+    {{{{-1, -1, -1, 17}, {{1, 2, 1, 17}, {2, 3, 5, 17}, {1, 2, 1, 17}}},
+                       {{17, 7}, {{17, 7}, {17, 7}, {17, 7}}}},
+                      {false, true}},
+};
+
 const auto fullyConnectedParams3D_smoke = ::testing::Combine(::testing::ValuesIn(IS3D_smoke()),
                                                              ::testing::Values(ElementType::f32),
                                                              ::testing::Values(ElementType::dynamic),
@@ -1084,6 +1101,82 @@ const auto testParams3D_smoke = ::testing::Combine(fullyConnectedParams3D_smoke,
                                              ::testing::ValuesIn(filterCPUInfo(filterSpecificParams())));
 
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D, MatMulLayerCPUTest, testParams3D_smoke, MatMulLayerCPUTest::getTestCaseName);
+
+const auto fullyConnectedParams4DShared = ::testing::Combine(::testing::ValuesIn(f32SharedWeightsRank4Shapes),
+                                                           ::testing::Values(ElementType::f32),
+                                                           ::testing::Values(ElementType::dynamic),
+                                                           ::testing::Values(ElementType::dynamic),
+                                                           ::testing::Values(utils::InputLayerType::CONSTANT),
+                                                           ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                                           ::testing::Values(emptyAdditionalConfig()));
+const auto testParams4DShared = ::testing::Combine(fullyConnectedParams4DShared,
+                                                 ::testing::Values(MatMulNodeType::FullyConnected),
+                                                 ::testing::Values(fusingRelu,
+                                                                   fusingPReluPerTensor,
+                                                                   fusingBiasGelu,
+                                                                   fusingFakeQuantizePerTensorRelu),
+                                                 ::testing::ValuesIn(filterCPUInfo(filterSpecificParams())));
+INSTANTIATE_TEST_SUITE_P(smoke_FC_4D_SharedWeights, MatMulLayerCPUTest, testParams4DShared,
+                         MatMulLayerCPUTest::getTestCaseName);
+
+// Coverage for rank > 4 inputs and leading-unit higher-rank shared weights (srcRank != dstRank).
+const std::vector<ShapeRelatedParams> f32SharedWeightsExtendedShapes = {
+    {static_shapes_to_test_representation({{2, 2, 3, 5, 17}, {17, 7}}), {false, false}},
+    {{{{-1, 2, -1, -1, 17}, {{1, 2, 1, 2, 17}, {2, 2, 3, 5, 17}}},
+      {{17, 7}, {{17, 7}, {17, 7}}}},
+     {false, true}},
+    {static_shapes_to_test_representation({{5, 17}, {1, 17, 7}}), {false, false}},
+    {static_shapes_to_test_representation({{2, 5, 17}, {1, 1, 17, 7}}), {false, true}},
+    {{{{-1, 17}, {{5, 17}, {3, 17}}},
+      {{1, 17, 7}, {{1, 17, 7}, {1, 17, 7}}}},
+     {false, false}},
+};
+
+const auto fullyConnectedParamsExtendedShapes =
+    ::testing::Combine(::testing::ValuesIn(f32SharedWeightsExtendedShapes),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(emptyAdditionalConfig()));
+const auto testParamsExtendedShapes = ::testing::Combine(fullyConnectedParamsExtendedShapes,
+                                                         ::testing::Values(MatMulNodeType::FullyConnected),
+                                                         ::testing::Values(fusingRelu,
+                                                                           fusingBiasGelu,
+                                                                           fusingFakeQuantizePerTensorRelu),
+                                                         ::testing::ValuesIn(filterCPUInfo(filterSpecificParams())));
+INSTANTIATE_TEST_SUITE_P(smoke_FC_ExtendedShapes,
+                         MatMulLayerCPUTest,
+                         testParamsExtendedShapes,
+                         MatMulLayerCPUTest::getTestCaseName);
+
+// Coverage for dynamic shapes with runtime zero-sized batches (executed with scalar Relu).
+const std::vector<ShapeRelatedParams> f32SharedWeightsDynamicZeroShapes = {
+    {{{{-1, 2, -1, -1, 17}, {{1, 2, 1, 2, 17}, {0, 2, 3, 4, 17}, {2, 2, 3, 5, 17}}},
+      {{17, 7}, {{17, 7}, {17, 7}, {17, 7}}}},
+     {false, true}},
+    {{{{-1, 17}, {{5, 17}, {0, 17}, {3, 17}}},
+      {{1, 17, 7}, {{1, 17, 7}, {1, 17, 7}, {1, 17, 7}}}},
+     {false, false}},
+};
+
+const auto fullyConnectedParamsDynamicZero =
+    ::testing::Combine(::testing::ValuesIn(f32SharedWeightsDynamicZeroShapes),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(emptyAdditionalConfig()));
+const auto testParamsDynamicZero = ::testing::Combine(fullyConnectedParamsDynamicZero,
+                                                      ::testing::Values(MatMulNodeType::FullyConnected),
+                                                      ::testing::Values(fusingRelu),
+                                                      ::testing::ValuesIn(filterCPUInfo(filterSpecificParams())));
+INSTANTIATE_TEST_SUITE_P(smoke_FC_DynamicZero,
+                         MatMulLayerCPUTest,
+                         testParamsDynamicZero,
+                         MatMulLayerCPUTest::getTestCaseName);
 
 std::vector<fusingSpecificParams> fusingParamsSet3D_nightly {
         fusingFakeQuantizePerTensorRelu,

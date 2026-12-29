@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <any>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -223,6 +225,120 @@ struct CreateOptimalConfigDefault {
         return createOptimalConfigCommon(config, dnnlMatMulTypeMapping, dnnlFCLayoutConfig, fcMappingNotation);
     }
 };
+
+#if defined(OPENVINO_ARCH_X86_64)
+// Dense f32 FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
+// Supports arbitrary input rank >= 2, shared 2D weights with optional leading unit dims ([1..., OC, IC]),
+// mismatched src/dst ranks (dstRank >= srcRank), and dynamic output channel (dst.back() == UNDEFINED_DIM).
+// Configurations rejected below remain on their existing routes (primarily legacy fullyconnected_dnnl).
+//
+// TODOs for legacy FC rules not yet migrated here:
+// 1. Precisions: bf16/f16, static INT8, and mixed-precision configs (P4).
+// 2. Weights & quantization: dynamic weight shapes, weight decompression,
+//    dynamic quantization (DQ scales), and automatic sparse weights (P5).
+// 3. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
+//    and non-unit higher-rank weights (batched 3D weights are already handled by matmul_dnnl below).
+// 4. Bias: non-f32, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
+// 5. Post-ops:
+//    - FakeQuantize modes other than quantization_dequantization (quantization_only, binarization).
+//    - Other post-op types (SumPostOp, DepthwiseConvolutionPostOp, general binary post-ops).
+//    - Rank >= 4 per-channel post-ops: legacy FullyConnected::getFusingAxis() maps rank-4 to axis 1
+//      (not last axis 3), and FakeQuantize::isSupportedOperation() rejects per-channel axis >= 3.
+static bool supportsF32DenseMatMul(const FCConfig& config) {
+    // TODO: migrate non-f32 precisions (bf16/f16/INT8) and DQ scales.
+    if (!ov::with_cpu_x86_avx2() || !all_of(f32, srcType(config), weiType(config), dstType(config)) ||
+        !config.attrs.dqScales.empty() || srcRank(config) < 2 || weiRank(config) < 2 ||
+        dstRank(config) < srcRank(config)) {
+        return false;
+    }
+    // TODO: migrate dynamic weight shapes.
+    if (config.descs.at(ARG_WEI)->getShape().isDynamic()) {
+        return false;
+    }
+    const auto& src = srcDims(config);
+    const auto& wei = weiDims(config);
+    const auto& dst = dims<FCConfig, ARG_DST>(config);
+    // Require shared 2D weights ([OC, IC] or [1, ..., OC, IC]); batched 3D weights use the matmul_dnnl branch below.
+    if (!std::all_of(wei.begin(), wei.end() - 2, [](Dim d) {
+            return d == 1;
+        })) {
+        return false;
+    }
+    const Dim oc = wei[wei.size() - 2];
+    const Dim ic = wei[wei.size() - 1];
+    // Static zero-sized descriptors cannot create a dnnl::matmul::primitive_desc; dynamic runtime 0-dim
+    // shapes have UNDEFINED_DIM here and are safely skipped by Node::isExecutable().
+    if (oc == 0 || ic == 0 || (dst.back() != Shape::UNDEFINED_DIM && dst.back() != oc) ||
+        std::any_of(src.begin(),
+                    src.end(),
+                    [](Dim d) {
+                        return d == 0;
+                    }) ||
+        std::any_of(dst.begin(), dst.end(), [](Dim d) {
+            return d == 0;
+        })) {
+        return false;
+    }
+    // TODO: rank >= 4 per-channel post-ops are rejected because legacy FC fusing axis is not the last axis
+    // at rank 4 and FakeQuantize::isSupportedOperation() only allows per-channel axes 1 and 2.
+    const auto validPostOpParameter = [&](const std::vector<float>& values) {
+        return values.size() == 1 || (dstRank(config) <= 3 && values.size() == oc);
+    };
+    for (const auto& postOp : config.attrs.postOps) {
+        if (std::any_cast<ActivationPostOp>(&postOp) != nullptr) {
+            continue;
+        }
+        if (const auto* scaleShift = std::any_cast<ScaleShiftPostOp>(&postOp)) {
+            switch (scaleShift->type()) {
+            case ScaleShiftPostOp::Type::prelu:
+            case ScaleShiftPostOp::Type::multiply:
+            case ScaleShiftPostOp::Type::divide:
+                if (!validPostOpParameter(scaleShift->scales())) {
+                    return false;
+                }
+                break;
+            case ScaleShiftPostOp::Type::add:
+            case ScaleShiftPostOp::Type::subtract:
+                if (!validPostOpParameter(scaleShift->shifts())) {
+                    return false;
+                }
+                break;
+            case ScaleShiftPostOp::Type::muladd:
+                if (!validPostOpParameter(scaleShift->scales()) || !validPostOpParameter(scaleShift->shifts())) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+            }
+        } else if (const auto* fq = std::any_cast<FakeQuantizePostOp>(&postOp)) {
+            // TODO: migrate quantization_only / binarization FakeQuantize modes.
+            if (fq->type() != FakeQuantizePostOp::Type::quantization_dequantization ||
+                !validPostOpParameter(fq->cropLow()) || !validPostOpParameter(fq->cropHigh()) ||
+                !validPostOpParameter(fq->inputScale()) || !validPostOpParameter(fq->inputShift()) ||
+                !validPostOpParameter(fq->outputScale()) || !validPostOpParameter(fq->outputShift())) {
+                return false;
+            }
+        } else {
+            // TODO: migrate SumPostOp, DepthwiseConvolutionPostOp, and other post-op types.
+            return false;
+        }
+    }
+    if (hasBias(config)) {
+        const auto& bias = config.descs.at(ARG_BIAS);
+        // TODO: migrate non-f32, dynamic, and rank > 2 bias shapes.
+        if (biaType(config) != f32 || bias->getShape().isDynamic()) {
+            return false;
+        }
+        const auto& biasDims = bias->getShape().getStaticDims();
+        if (biasDims.empty() || biasDims.size() > 2 || biasDims.back() != oc ||
+            (biasDims.size() == 2 && biasDims.front() != 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 // to keep OV_CPU_INSTANCE macros aligned
 // clang-format off
@@ -461,6 +577,11 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     })
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
+#if defined(OPENVINO_ARCH_X86_64)
+                if (supportsF32DenseMatMul(config)) {
+                    return true;
+                }
+#endif
                 // fp8 decompression uses rank-2 [OC, IC] weights
                 if (any_of(weiType(config), f8e4m3, f8e5m2)) {
                     VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
@@ -502,7 +623,8 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     matMulAttrs,
                     memory,
                     context,
-                    false);
+                    false,
+                    true);
             })
         OV_CPU_INSTANCE_DNNL(
             "fullyconnected_dnnl",

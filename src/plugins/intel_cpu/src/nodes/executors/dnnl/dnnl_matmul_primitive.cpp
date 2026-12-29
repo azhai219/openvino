@@ -38,6 +38,7 @@
 #include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 #include "thread_pool_imp.hpp"
+#include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 
@@ -153,6 +154,16 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
     return primitive;
 }
 
+template <typename DimsT>
+static bool hasShared2DWeights(const DimsT& dims) {
+    if (dims.size() < 2) {
+        return false;
+    }
+    return std::all_of(dims.begin(), dims.end() - 2, [](const auto d) {
+        return d == 1;
+    });
+}
+
 DnnlMemoryDescPtr DnnlMatMulPrimitive::makeTransposedWeightDescriptor(const DnnlMemoryDescPtr& srcDesc,
                                                                       const DnnlMemoryDescPtr& dstDesc,
                                                                       const MatMulAttrs& attrs) {
@@ -178,7 +189,13 @@ DnnlMemoryDescPtr DnnlMatMulPrimitive::makeTransposedWeightDescriptor(const Dnnl
         }
     };
 
-    const auto& weiDesc = srcDesc->getDnnlDesc();
+    const auto& rawWeiDesc = srcDesc->getDnnlDesc();
+    const auto rawWeiDims = rawWeiDesc.get_dims();
+    const auto weiDesc =
+        (attrs.fcSemantic && rawWeiDesc.get_ndims() > 2 && hasShared2DWeights(rawWeiDims) &&
+         dstDesc->getDnnlDesc().get_ndims() == 2)
+            ? rawWeiDesc.reshape({rawWeiDims[rawWeiDims.size() - 2], rawWeiDims[rawWeiDims.size() - 1]})
+            : rawWeiDesc;
     const auto wDataType = weiDesc.get_data_type();
     /* in case the second input is constant we can transpose weights beforehand
      * and avoid transposition during execution */
@@ -208,8 +225,16 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
     const auto& weiDesc = memory.at(ARG_WEI)->getDescPtr();
     const auto& dstDesc = memory.at(ARG_DST)->getDescPtr();
 
+    const bool staticShared2DWeights =
+        !weiDesc->getShape().isDynamic() && hasShared2DWeights(weiDesc->getShape().getStaticDims());
     const auto& originalDims = dstDesc->getShape().getMinDims();
-    const auto& dims = originalDims;
+    const bool flattenTo2D =
+        attrs.fcSemantic && !useWeightsDecompression && staticShared2DWeights && originalDims.size() > 2;
+    auto dims = flattenTo2D ? reshapeDownToRank<2>(originalDims) : originalDims;
+    if (attrs.fcSemantic && staticShared2DWeights && !dims.empty()) {
+        const auto& weiDims = weiDesc->getShape().getStaticDims();
+        dims.back() = weiDims[weiDims.size() - 2];
+    }
 
     auto isINT8 =
         any_of(srcDesc->getPrecision(), ov::element::u8, ov::element::i8) && weiDesc->getPrecision() == ov::element::i8;
@@ -269,12 +294,19 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
     auto weiDims = weightDesc.get_dims();
     std::swap(weiDims[weiDims.size() - 1], weiDims[weiDims.size() - 2]);
 
+    const bool flattenTo2D = !useWeightsDecompression && hasShared2DWeights(weiDims) &&
+                             (inputDesc.get_ndims() > 2 || weightDesc.get_ndims() > 2 || outputDesc.get_ndims() > 2);
     const auto maxRank =
-        std::max({inputDesc.get_ndims(), weightDesc.get_ndims(), biasDesc.get_ndims(), outputDesc.get_ndims()});
-    const auto inpDims = normalizeToRank(inputDesc.get_dims(), maxRank);
-    const auto biaDims = normalizeToRank(biasDesc.get_dims(), maxRank);
-    const auto outDims = normalizeToRank(outputDesc.get_dims(), maxRank);
-    weiDims = normalizeToRank(weiDims, maxRank);
+        flattenTo2D
+            ? 2
+            : std::max({inputDesc.get_ndims(), weightDesc.get_ndims(), biasDesc.get_ndims(), outputDesc.get_ndims()});
+    const auto inpDims =
+        flattenTo2D ? reshapeDownToRank<2>(inputDesc.get_dims()) : normalizeToRank(inputDesc.get_dims(), maxRank);
+    const auto biaDims = flattenTo2D && biasDesc.get_ndims() > 2 ? reshapeDownToRank<2>(biasDesc.get_dims())
+                                                                 : normalizeToRank(biasDesc.get_dims(), maxRank);
+    const auto outDims =
+        flattenTo2D ? reshapeDownToRank<2>(outputDesc.get_dims()) : normalizeToRank(outputDesc.get_dims(), maxRank);
+    weiDims = flattenTo2D ? reshapeDownToRank<2>(weiDims) : normalizeToRank(weiDims, maxRank);
 
     const dnnl::memory::desc inputsDesc = inputDesc.reshape(inpDims);
     const dnnl::memory::desc outputsDesc = outputDesc.reshape(outDims);
@@ -629,14 +661,21 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
     const auto postOpData =
         createPrimitiveAttrs(attrs, memory, context, useWeightsDecompression, attrs.weightsNonTransposed);
 
-    if (srcDesc->getShape().isDynamic() || weiDesc->getShape().isDynamic()) {
-        if (attrs.fcSemantic && srcDesc->getShape().getRank() != weiDesc->getShape().getRank()) {
-            // FC semantic: rank-2 static weights with possibly higher-rank dynamic src/dst, so
-            // only src/dst get dummy dims; K == IC and N == OC are taken from the [OC, IC] weights.
+    if (srcDesc->getShape().isDynamic() || weiDesc->getShape().isDynamic() || dstDesc->getShape().isDynamic()) {
+        if (attrs.fcSemantic && !weiDesc->getShape().isDynamic() &&
+            hasShared2DWeights(weiDesc->getShape().getStaticDims()) &&
+            dstDesc->getShape().getRank() >= srcDesc->getShape().getRank()) {
+            // FC semantic: static shared 2D weights ([1..., OC, IC]) with arbitrary-rank dynamic src/dst,
+            // so only src/dst get dummy dims; K == IC and N == OC are taken from the static weights.
             const auto& weiDims = weiDesc->getShape().getStaticDims();
             auto srcDummyDims = MemoryDescUtils::makeDummyShape(srcDesc->getShape()).getStaticDims();
             srcDummyDims.back() = weiDims[weiDims.size() - 1];
-            auto dstDummyDims = srcDummyDims;
+            VectorDims dstDummyDims(dstDesc->getShape().getRank(), 1);
+            const size_t batchRank = srcDummyDims.size() - 1;
+            const size_t startIdx = dstDummyDims.size() - batchRank - 1;
+            for (size_t i = 0; i < batchRank; i++) {
+                dstDummyDims[i + startIdx] = srcDummyDims[i];
+            }
             dstDummyDims.back() = weiDims[weiDims.size() - 2];
 
             srcDesc = std::make_shared<DnnlBlockedMemoryDesc>(srcDesc->getPrecision(), Shape(srcDummyDims));

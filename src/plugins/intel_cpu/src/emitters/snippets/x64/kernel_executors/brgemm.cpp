@@ -113,6 +113,18 @@ void BrgemmKernelExecutor::execute(const BrgemmKernelExecutor* executor, call_ar
     const auto& config = static_cast<const BrgemmKernelConfig&>(executor->get_config());
     OV_CPU_JIT_EMITTER_ASSERT(kernel, "has nullptr compiler kernel or invalid config");
 
+#ifdef SNIPPETS_DEBUG_CAPS
+    // The oneDNN kernel call operator is no longer virtual. Dispatch the scalar reference explicitly.
+    if (const auto ref_kernel = std::dynamic_pointer_cast<brgemm_ref_kernel>(kernel->brgemm_kernel)) {
+        brgemm_kernel_params_t params{};
+        params.ptr_A = args->A;
+        params.ptr_B = args->B;
+        params.ptr_C = args->C;
+        (*ref_kernel)(&params);
+        return;
+    }
+#endif
+
     // Note: compensations should be applied only once, so we do it only on the first iteration, when beta == 0
     const auto is_with_comp = config.get_beta() == 0 && config.is_with_comp();
     // TODO: support postops in case of blocking.
@@ -140,7 +152,9 @@ std::shared_ptr<BrgemmCompiledKernel> BrgemmKernelReferenceExecutor::compile_ker
     return res;
 }
 
-brgemm_ref_kernel::brgemm_ref_kernel(BrgemmKernelConfig c) : m_config(std::move(c)) {
+brgemm_ref_kernel::brgemm_ref_kernel(BrgemmKernelConfig c)
+    : dnnl::impl::cpu::x64::brgemm_kernel_t("brgemm_ref_kernel", c.get_isa()),
+      m_config(std::move(c)) {
     OV_CPU_JIT_EMITTER_ASSERT(!m_config.is_with_comp(), "brgemm_ref_kernel doesn't currently support compensations");
     OV_CPU_JIT_EMITTER_ASSERT(
         all_of(dnnl_data_type_t::dnnl_f32, m_config.get_dt_in0(), m_config.get_dt_in1(), m_config.get_dt_out()),

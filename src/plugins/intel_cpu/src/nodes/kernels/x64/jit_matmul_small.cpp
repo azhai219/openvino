@@ -31,7 +31,7 @@ void jit_uni_matmul_small_kernel_f32<isa>::generate() {
     for (int i = 0; i < p.len(); i++) {
         auto& post_op = p.entry_[i];
         if (post_op.is_eltwise()) {
-            eltwise_injectors.push_back(std::make_shared<jit_uni_eltwise_injector_t<isa>>(this,
+            eltwise_injectors.push_back(std::make_shared<jit_uni_eltwise_injector_t<Vmm>>(this,
                                                                                           post_op.eltwise.alg,
                                                                                           post_op.eltwise.alpha,
                                                                                           post_op.eltwise.beta,

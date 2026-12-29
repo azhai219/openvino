@@ -5,6 +5,7 @@
 #pragma once
 
 #include <oneapi/dnnl/dnnl_types.h>
+#include <xbyak/xbyak.h>
 
 #include <cpu/x64/cpu_isa_traits.hpp>
 #include <cstddef>
@@ -51,9 +52,8 @@ protected:
     float alpha{0.F};
     float beta{0.F};
 
-    std::shared_ptr<dnnl::impl::cpu::x64::jit_uni_eltwise_injector_t<dnnl::impl::cpu::x64::avx2>> eltwise_injector_avx2;
-    std::shared_ptr<dnnl::impl::cpu::x64::jit_uni_eltwise_injector_t<dnnl::impl::cpu::x64::avx512_core>>
-        eltwise_injector_avx512_core;
+    std::shared_ptr<dnnl::impl::cpu::x64::jit_uni_eltwise_injector_t<Xbyak::Ymm>> eltwise_injector_avx2;
+    std::shared_ptr<dnnl::impl::cpu::x64::jit_uni_eltwise_injector_t<Xbyak::Zmm>> eltwise_injector_avx512_core;
 
 private:
     size_t get_inputs_num() const override;

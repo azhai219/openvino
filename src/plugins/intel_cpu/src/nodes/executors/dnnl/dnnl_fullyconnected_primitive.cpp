@@ -332,7 +332,7 @@ static dnnl::inner_product_forward::primitive_desc createDescriptorInternal(cons
                                                                             const dnnl::memory::desc& outputDesc,
                                                                             const dnnl::primitive_attr& attr,
                                                                             const dnnl::engine& engine,
-                                                                            const bool useSparseWeights,
+                                                                            const bool /*useSparseWeights*/,
                                                                             const bool useWeightsDecompression) {
     const auto normalizedInputDesc = normalizeDescriptor(inputDesc);
     const auto normalizedOutputDesc = normalizeDescriptor(outputDesc);
@@ -361,9 +361,11 @@ static dnnl::inner_product_forward::primitive_desc createDescriptorInternal(cons
         wdt = memory::data_type::s8;
     }
 
-    const dnnl::memory::desc weightsDesc =
-        useSparseWeights ? dnnl::memory::desc::packed_v0(normalizedWeightDesc.get_dims(), wdt)
-                         : dnnl::memory::desc(normalizedWeightDesc.get_dims(), wdt, memory::format_tag::any);
+    // TODO: Restore sparse weights packing after migrating the legacy packed_v0 API.
+    // const dnnl::memory::desc weightsDesc =
+    //     useSparseWeights ? dnnl::memory::desc::packed_v0(normalizedWeightDesc.get_dims(), wdt)
+    //                      : dnnl::memory::desc(normalizedWeightDesc.get_dims(), wdt, memory::format_tag::any);
+    const dnnl::memory::desc weightsDesc(normalizedWeightDesc.get_dims(), wdt, memory::format_tag::any);
 
     return {engine,
             dnnl::prop_kind::forward_inference,

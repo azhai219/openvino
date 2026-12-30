@@ -227,28 +227,37 @@ struct CreateOptimalConfigDefault {
 };
 
 #if defined(OPENVINO_ARCH_X86_64)
-// Dense f32 FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
+// Dense f32/bf16/f16 FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
 // Supports arbitrary input rank >= 2, shared 2D weights with optional leading unit dims ([1..., OC, IC]),
 // mismatched src/dst ranks (dstRank >= srcRank), and dynamic output channel (dst.back() == UNDEFINED_DIM).
 // Configurations rejected below remain on their existing routes (primarily legacy fullyconnected_dnnl).
 //
 // TODOs for legacy FC rules not yet migrated here:
-// 1. Precisions: bf16/f16, static INT8, and mixed-precision configs (P4).
+// 1. Precisions: static INT8 and other mixed-precision configs (P4).
 // 2. Weights & quantization: dynamic weight shapes, weight decompression,
 //    dynamic quantization (DQ scales), and automatic sparse weights (P5).
 // 3. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
 //    and non-unit higher-rank weights (batched 3D weights are already handled by matmul_dnnl below).
-// 4. Bias: non-f32, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
+// 4. Bias: non-float, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
 // 5. Post-ops:
 //    - FakeQuantize modes other than quantization_dequantization (quantization_only, binarization).
 //    - Other post-op types (SumPostOp, DepthwiseConvolutionPostOp, general binary post-ops).
 //    - Rank >= 4 per-channel post-ops: legacy FullyConnected::getFusingAxis() maps rank-4 to axis 1
 //      (not last axis 3), and FakeQuantize::isSupportedOperation() rejects per-channel axis >= 3.
-static bool supportsF32DenseMatMul(const FCConfig& config) {
-    // TODO: migrate non-f32 precisions (bf16/f16/INT8) and DQ scales.
-    if (!ov::with_cpu_x86_avx2() || !all_of(f32, srcType(config), weiType(config), dstType(config)) ||
-        !config.attrs.dqScales.empty() || srcRank(config) < 2 || weiRank(config) < 2 ||
+static bool supportsFloatDenseMatMul(const FCConfig& config) {
+    if (!hasAvx2Support() || !config.attrs.dqScales.empty() || srcRank(config) < 2 || weiRank(config) < 2 ||
         dstRank(config) < srcRank(config)) {
+        return false;
+    }
+    const auto srcPrc = srcType(config);
+    const auto weiPrc = weiType(config);
+    const auto dstPrc = dstType(config);
+    // Match dense f32/bf16/f16 entries in dnnlMatMulTypeMapping; keep weight decompression (e.g. f32 x f16/bf16)
+    // and INT8 configs on their existing routes.
+    const bool isF32Dense = all_of(f32, srcPrc, weiPrc, dstPrc);
+    const bool isBF16Dense = srcPrc == bf16 && any_of(weiPrc, bf16, f32) && any_of(dstPrc, bf16, f32);
+    const bool isF16Dense = srcPrc == f16 && weiPrc == f16 && any_of(dstPrc, f16, f32);
+    if (!isF32Dense && !isBF16Dense && !isF16Dense) {
         return false;
     }
     // TODO: migrate dynamic weight shapes.
@@ -326,8 +335,8 @@ static bool supportsF32DenseMatMul(const FCConfig& config) {
     }
     if (hasBias(config)) {
         const auto& bias = config.descs.at(ARG_BIAS);
-        // TODO: migrate non-f32, dynamic, and rank > 2 bias shapes.
-        if (biaType(config) != f32 || bias->getShape().isDynamic()) {
+        // TODO: migrate non-float, dynamic, and rank > 2 bias shapes.
+        if (!biaType(config).is_real() || bias->getShape().isDynamic()) {
             return false;
         }
         const auto& biasDims = bias->getShape().getStaticDims();
@@ -578,7 +587,7 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
 #if defined(OPENVINO_ARCH_X86_64)
-                if (supportsF32DenseMatMul(config)) {
+                if (supportsFloatDenseMatMul(config)) {
                     return true;
                 }
 #endif

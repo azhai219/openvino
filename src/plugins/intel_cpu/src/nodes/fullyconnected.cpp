@@ -52,6 +52,7 @@
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #if defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/executors/dnnl/dnnl_matmul_primitive.hpp"
 #    include "transformations/rt_info/disable_precision_conversion.hpp"
 #    include "utils/precision_support.h"
 #endif
@@ -72,12 +73,6 @@ namespace ov::intel_cpu::node {
 ov::element::TypeVector FullyConnected::getSupportedCompressedWeightsTypes() {
     using ov::element::Type_t;
 
-    bool useMatmulPrim = false;
-    CPU_DEBUG_CAP_ENABLE(useMatmulPrim = getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");)
-
-    if (useMatmulPrim) {
-        return {Type_t::u8, Type_t::i8};
-    }
 #if defined(OPENVINO_ARCH_X86_64)
     return {Type_t::u8,
             Type_t::i8,
@@ -101,14 +96,8 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedWeightsTypes() {
 ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes() {
     using ov::element::Type_t;
 
-    bool useMatmulPrim = false;
-    CPU_DEBUG_CAP_ENABLE(useMatmulPrim = getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");)
-
-    if (useMatmulPrim) {
-        return {Type_t::f32, Type_t::f16};
-    }
 #if defined(OPENVINO_ARCH_X86_64)
-    // f16 is accepted only for fp8 weights, see isSupportedCompressedOperation()
+    // f16 is accepted only for fp8 and non-DQ u8 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
 #elif defined(OV_CPU_WITH_KLEIDIAI)
     return {Type_t::f32};
@@ -200,15 +189,17 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             return IC >= 4 && OC != 1;
         }
 
-        bool useMatmulPrim = false;
-        CPU_DEBUG_CAP_ENABLE(useMatmulPrim = getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");)
-        // At the moment there is no implementation supporting integer weights decompression with f16 input
-        // (subject to change once we completely switch to dnnl::matmul).
-        if (!useMatmulPrim && op->get_input_element_type(DATA) == ov::element::f16) {
+        const bool isU8MatMulDecompression =
+            weightsPrecision == ov::element::u8 && config.fcDynamicQuantizationGroupSize == 0;
+        // Integer weights decompression with f16 input is only supported via dnnl::matmul
+        // (currently enabled for non-DQ u8 on AVX512-FP16+).
+        if (op->get_input_element_type(DATA) == ov::element::f16 &&
+            !(isU8MatMulDecompression && ov::with_cpu_x86_avx512_core_fp16())) {
             return false;
         }
 
-        if (ov::with_cpu_x86_avx512_core_amx() && config.inferencePrecision == ov::element::bf16) {
+        if (!isU8MatMulDecompression && ov::with_cpu_x86_avx512_core_amx() &&
+            config.inferencePrecision == ov::element::bf16) {
             // OneDNN AMX IP implementation has limited shapes support due to performance considerations. As a
             // current solution conditions below are copied from OneDNN to make sure correct IP impl will be
             // used since fallback one doesn't support weights decompression feature.
@@ -223,6 +214,10 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         if (IC % group_size != 0 || group_size < 4 || OC == 1) {
+            return false;
+        }
+
+        if (isU8MatMulDecompression && !DnnlMatMulPrimitive::isSupportedDecompressionGroupSize(group_size, IC)) {
             return false;
         }
 
@@ -282,9 +277,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
     }
     return true;
 #else
-    bool useMatmulPrim = false;
-    CPU_DEBUG_CAP_ENABLE(useMatmulPrim = getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");)
-    return useMatmulPrim;
+    return false;
 #endif
 }
 

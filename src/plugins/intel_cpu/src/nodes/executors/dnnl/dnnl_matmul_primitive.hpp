@@ -72,6 +72,8 @@ public:
                                             ov::element::Type weightsType,
                                             Config::ModelType modelType = Config::ModelType::Unknown);
 
+    static bool isSupportedDecompressionGroupSize(size_t groupSize, size_t ic);
+
     static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
                                                             const MemoryArgs& memory,
                                                             const ExecutorContext::CPtr& context,

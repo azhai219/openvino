@@ -12,7 +12,6 @@
 #include "internal_properties.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/util/env_util.hpp"
 
 using namespace CPUTestUtils;
 
@@ -262,20 +261,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai_asym,
                                             ::testing::Values(false),  
                                             ::testing::Values(enable_dyn_quant_config_kleidiai),  
                                             ::testing::ValuesIn(fusing_params),  
-                                            ::testing::Values(true)),  // should_use_decompression_impl() can also be passed
+                                            ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<ov::test::ElementType> weights_precisions = {ov::element::u8, ov::element::i8};
 
 const ov::AnyMap basic_config = {ov::hint::inference_precision(ov::element::f16)};
-
-bool should_use_decompression_impl() {
-#ifdef CPU_DEBUG_CAPS
-    return ov::util::getenv_bool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");
-#else
-    return false;
-#endif
-}
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes = {
     {{{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}}, {16, 32}},
@@ -299,7 +290,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights,
                                             ::testing::Values(false),
                                             ::testing::Values(basic_config),
                                             ::testing::ValuesIn(fusing_params),
-                                            ::testing::Values(should_use_decompression_impl())),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes_corner_cases = {
@@ -329,7 +320,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_corner_cases,
                                             ::testing::ValuesIn(reshape_on_decompression),
                                             ::testing::Values(basic_config),
                                             ::testing::Values(emptyFusingSpec),
-                                            ::testing::Values(should_use_decompression_impl())),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 // INT8 KleidiAI FC runs a 1-row GEMV kernel when M == 1 and a 16x4 GEMM kernel otherwise

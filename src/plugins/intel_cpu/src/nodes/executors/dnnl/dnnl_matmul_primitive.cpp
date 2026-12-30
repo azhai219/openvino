@@ -129,12 +129,12 @@ static bool hasShared2DWeights(const DimsT& dims) {
 
 static bool shouldFlattenFcTo2D(const bool fcSemantic,
                                 const bool useWeightsDecompression,
-                                const bool isF32HalfFloat,
+                                const bool isFp8Weights,
                                 const size_t srcRank,
                                 const size_t weiRank,
                                 const size_t dstRank,
                                 const bool staticShared2DWeights) {
-    return fcSemantic && (!useWeightsDecompression || isF32HalfFloat) && staticShared2DWeights &&
+    return fcSemantic && (!useWeightsDecompression || !isFp8Weights) && staticShared2DWeights &&
            (srcRank > 2 || weiRank > 2 || dstRank > 2);
 }
 
@@ -149,13 +149,13 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
 
     const auto useWeightsDecompression =
         useWeightsDecompressionImpl(srcDesc->getPrecision(), weiDesc->getPrecision(), attrs.modelType);
-    const bool isF32HalfFloat = srcDesc->getPrecision() == f32 && any_of(weiDesc->getPrecision(), f16, bf16);
+    const bool isFp8Weights = any_of(weiDesc->getPrecision(), f8e4m3, f8e5m2);
     const auto srcDnnlDesc = srcDesc->getDnnlDesc();
     const auto weiDnnlDesc = weiDesc->getDnnlDesc();
     const auto dstDnnlDesc = dstDesc->getDnnlDesc();
     if (shouldFlattenFcTo2D(attrs.fcSemantic,
                             useWeightsDecompression,
-                            isF32HalfFloat,
+                            isFp8Weights,
                             srcDnnlDesc.get_ndims(),
                             weiDnnlDesc.get_ndims(),
                             dstDnnlDesc.get_ndims(),
@@ -274,9 +274,10 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
         !weiDesc->getShape().isDynamic() && hasShared2DWeights(weiDesc->getShape().getStaticDims());
     const auto& originalDims = dstDesc->getShape().getMinDims();
     const bool isF32HalfFloat = srcDesc->getPrecision() == f32 && any_of(weiDesc->getPrecision(), f16, bf16);
+    const bool isFp8Weights = any_of(weiDesc->getPrecision(), f8e4m3, f8e5m2);
     const bool flattenTo2D = shouldFlattenFcTo2D(attrs.fcSemantic,
                                                  useWeightsDecompression,
-                                                 isF32HalfFloat,
+                                                 isFp8Weights,
                                                  srcDesc->getShape().getRank(),
                                                  weiDesc->getShape().getRank(),
                                                  originalDims.size(),
@@ -310,9 +311,11 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
                                 attrs.dqScales);
 
     if (memory.count(ARG_WEI | ARG_ATTR_SCALES) != 0U) {
+        const auto& weiStaticDims = weiDesc->getShape().getStaticDims();
         const auto maxRank =
             std::max({srcDesc->getShape().getRank(), weiDesc->getShape().getRank(), dstDesc->getShape().getRank()});
-        const auto normWeiDims = normalizeToRank(weiDesc->getShape().getStaticDims(), maxRank);
+        const auto normWeiDims =
+            flattenTo2D ? reshapeDownToRank<2>(weiStaticDims) : normalizeToRank(weiStaticDims, maxRank);
         if (auto it = memory.find(ARG_WEI | ARG_ATTR_SCALES); it != memory.end()) {
             auto dstPrc = ov::element::f32;
             dnnlpoc.appendDecompressionScales(it->second, !weightsNonTransposed, dstPrc, normWeiDims);
@@ -353,11 +356,11 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
     auto weiDims = weightDesc.get_dims();
     std::swap(weiDims[weiDims.size() - 1], weiDims[weiDims.size() - 2]);
 
-    const bool isF32HalfFloat = inputDesc.get_data_type() == memory::data_type::f32 &&
-                                any_of(weightDesc.get_data_type(), memory::data_type::f16, memory::data_type::bf16);
+    const bool isFp8Weights =
+        any_of(weightDesc.get_data_type(), memory::data_type::f8_e4m3, memory::data_type::f8_e5m2);
     const bool flattenTo2D = shouldFlattenFcTo2D(true,
                                                  useWeightsDecompression,
-                                                 isF32HalfFloat,
+                                                 isFp8Weights,
                                                  inputDesc.get_ndims(),
                                                  weightDesc.get_ndims(),
                                                  outputDesc.get_ndims(),
@@ -698,9 +701,26 @@ bool DnnlMatMulPrimitive::useWeightsDecompressionImpl(const ov::element::Type in
     if (modelType == ov::intel_cpu::Config::ModelType::LLM && inputType == f32 && any_of(weightsType, f16, bf16)) {
         return true;
     }
-#endif
-
+    if (any_of(weightsType, u8, i8, u4, i4)) {
+        if (inputType == f32) {
+            return true;
+        }
+        if (inputType == bf16) {
+            return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_bf16);
+        }
+        if (inputType == f16) {
+            return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_fp16);
+        }
+    }
+    return false;
+#else
     return (any_of(inputType, f32, bf16, f16) && any_of(weightsType, u8, i8, u4, i4));
+#endif
+}
+
+bool DnnlMatMulPrimitive::isSupportedDecompressionGroupSize(const size_t groupSize, const size_t ic) {
+    // oneDNN matmul requires grouped decompression scales/zero-points (1 < group_size < K) to be a multiple of 16.
+    return groupSize > 0 && ic % groupSize == 0 && (groupSize == 1 || groupSize == ic || groupSize % 16 == 0);
 }
 
 DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatMulAttrs& attrs,

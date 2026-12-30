@@ -45,6 +45,15 @@ std::vector<ov::AnyMap> filter_additional_config_amx() {
     return additional_config;
 }
 
+std::vector<ov::AnyMap> filter_additional_config_fp16() {
+    std::vector<ov::AnyMap> additional_config = {};
+    if (ov::with_cpu_x86_avx512_core_fp16()) {
+        additional_config.push_back(
+            {{ov::hint::dynamic_quantization_group_size(0), ov::hint::inference_precision(ov::element::f16)}});
+    }
+    return additional_config;
+}
+
 const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
 const std::vector<ov::test::ElementType> weights_precisions = {ov::element::u8,
                                                                ov::element::u4,
@@ -55,7 +64,7 @@ const std::vector<ov::test::ElementType> weights_precisions_fp8 = {ov::element::
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes_basic = {
     {{{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}}, {16, 32}},
-    {{{}, {{1, 8, 16}}}, {16, 32}, 4ul},
+    {{{}, {{1, 8, 32}}}, {32, 32}, 16ul},
     {{{}, {{1, 4, 16}}}, {1, 16, 32}},
     {{{}, {{5, 40, 496}}}, {1, 496, 240}},
     {{{}, {{1, 4, 48}}}, {48, 256}},
@@ -261,6 +270,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_amx,
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_u8,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_basic),
+                                            ::testing::Values(ov::element::u8),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(filter_additional_config_fp16()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_amx_u2,
                          MatmulWeightsDecompression,
                          ::testing::Combine(::testing::ValuesIn(input_shapes_amx_u2),
@@ -330,7 +354,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_sym_amx,
 const std::vector<MatMulDecompressionShapeParams> input_shapes_corner_cases_basic = {
     {{{-1, -1, -1}, {{1, 4, 16}}}, {1, 16, 32}},
     {{{-1, -1, -1}, {{1, 4, 16}}}, {16, 32}},
-    {{{-1, -1, -1}, {{1, 5, 16}}}, {16, 32}, 4ul},
+    {{{-1, -1, -1}, {{1, 5, 32}}}, {32, 32}, 16ul},
     {{{-1, -1, -1}, {{1, 1, 4096}}}, {4096, 4096}, 128ul},
 };
 const std::vector<MatMulDecompressionShapeParams> input_shapes_corner_cases_amx = {
@@ -363,7 +387,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_corner_cases_basic,
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes_f32_decompression_f16_scale = {
     {{{}, {{1, 8, 16}}}, {16, 32}},
-    {{{}, {{1, 8, 16}}}, {16, 32}, 4ul},
+    {{{}, {{1, 8, 32}}}, {32, 32}, 16ul},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_f32_decompression_f16_scale,
@@ -384,6 +408,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_f32_decompression_f16_sca
 const std::vector<MatMulDecompressionShapeParams> input_shapes_corner_cases_negative = {
     {{{-1, -1, -1}, {{1, 512, 512}}}, {512, 1}},
     {{{-1, -1, -1}, {{1, 5, 32}}}, {32, 64}, 2ul},
+    {{{-1, -1, -1}, {{1, 5, 16}}}, {16, 32}, 4ul},
 };
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_corner_cases_negative,
                          MatmulWeightsDecompression,

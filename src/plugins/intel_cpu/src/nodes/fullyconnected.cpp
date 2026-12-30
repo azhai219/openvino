@@ -190,15 +190,16 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         const bool isMatMulWeightsDecompression =
-            any_of(weightsPrecision, ov::element::u8, ov::element::u4) && config.fcDynamicQuantizationGroupSize == 0;
+            DnnlMatMulPrimitive::isSupportedIntWeightsDecompressionType(weightsPrecision) &&
+            config.fcDynamicQuantizationGroupSize == 0;
         if (isMatMulWeightsDecompression) {
             if (!DnnlMatMulPrimitive::useWeightsDecompressionImpl(op->get_input_element_type(DATA),
                                                                   weightsPrecision,
                                                                   config.modelType)) {
                 return false;
             }
-            // oneDNN rejects sub-byte (u4) weight descriptors with odd inner stride (IC).
-            if (weightsPrecision == ov::element::u4 && IC % 2 != 0) {
+            // oneDNN rejects sub-byte weight descriptors with odd inner stride (IC).
+            if (weightsPrecision.bitwidth() < 8 && IC % 2 != 0) {
                 return false;
             }
         } else if (op->get_input_element_type(DATA) == ov::element::f16) {

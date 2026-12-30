@@ -694,6 +694,10 @@ static VectorDims makeDummyOutputDims(const VectorDims& inShape0,
     return outputShape;
 }
 
+bool DnnlMatMulPrimitive::isSupportedIntWeightsDecompressionType(const ov::element::Type weightsType) {
+    return any_of(weightsType, u8, i8, u4, i4);
+}
+
 bool DnnlMatMulPrimitive::useWeightsDecompressionImpl(const ov::element::Type inputType,
                                                       const ov::element::Type weightsType,
                                                       const ov::intel_cpu::Config::ModelType modelType) {
@@ -708,7 +712,7 @@ bool DnnlMatMulPrimitive::useWeightsDecompressionImpl(const ov::element::Type in
     if (modelType == ov::intel_cpu::Config::ModelType::LLM && inputType == f32 && any_of(weightsType, f16, bf16)) {
         return true;
     }
-    if (any_of(weightsType, u8, i8, u4, i4)) {
+    if (isSupportedIntWeightsDecompressionType(weightsType)) {
         if (inputType == f32) {
             return true;
         }
@@ -721,7 +725,7 @@ bool DnnlMatMulPrimitive::useWeightsDecompressionImpl(const ov::element::Type in
     }
     return false;
 #else
-    return (any_of(inputType, f32, bf16, f16) && any_of(weightsType, u8, i8, u4, i4));
+    return any_of(inputType, f32, bf16, f16) && isSupportedIntWeightsDecompressionType(weightsType);
 #endif
 }
 

@@ -164,7 +164,7 @@ static const TypeMapping dnnlMatMulTypeMapping {
     {{_u8 | _i8, _i8, _u8|_i8|_i32|_bf16|_f16|_f32|_dynamic, _u8|_i8|_i32|_bf16|_f16|_f32}, {bypass(), bypass(), bypass(),  bypass()}},
     {{_u8 | _i8, _i8, _any, _any},                            {bypass(), bypass(), just<f32>(), just<f32>()}},
     // compresses int weights
-    {{_f32 | _bf16 | _f16, _u8 | _i8 | _u4, _any, _any},      {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_f32 | _bf16 | _f16, _u8 | _i8 | _u4 | _i4, _any, _any}, {bypass(), bypass(), use<0>(), use<0>()}},
     // fp8 weights are decompressed inside the matmul kernel
     {{_bf16, _f8e4m3 | _f8e5m2, _any, _any},                  {bypass(), bypass(), use<0>(), use<0>()},
      []() { return hasFp8WeightsDecompressionSupport(ov::element::bf16); }},
@@ -182,16 +182,16 @@ static const TypeMapping dnnlMatMulTypeMapping {
 // clang-format on
 
 [[maybe_unused]] static inline bool noWeightsDecompression(const FCConfig& config) {
-    // fp8 weights are decompressed by dnnl::matmul rather than by the dnnl FC primitive
-    const bool fp8Decompression = any_of(weiType(config), f8e4m3, f8e5m2) &&
-                                  DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
+    // weights decompressed by dnnl::matmul (e.g. fp8, integer, LLM half-float)
+    const bool matmulDecompression =
+        DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
     // plugin-side low-precision weights are decompressed in the CPU plugin and dispatched to oneDNN matmul
 #if defined(OPENVINO_ARCH_X86_64)
     const bool pluginDecompression = WeightDecompressionKernel::supports(weiType(config), srcType(config));
 #else
     const bool pluginDecompression = false;
 #endif
-    return !fp8Decompression && !pluginDecompression &&
+    return !matmulDecompression && !pluginDecompression &&
            !DnnlFCPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
 }
 
@@ -212,27 +212,23 @@ static const TypeMapping dnnlMatMulTypeMapping {
     if (any_of(srcType(config), i32) && any_of(weiType(config), i32)) {
         return true;
     }
-    // bf16/f16 activations with fp8 weights decompression
-    if (any_of(weiType(config), f8e4m3, f8e5m2)) {
-        return DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
-    }
-    // float activations with u8/u4 weights decompression
-    if (any_of(srcType(config), f32, bf16, f16) && any_of(weiType(config), u8, u4)) {
-        return DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
+    // weights decompression (fp8 and integer weights)
+    if (DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType)) {
+        return true;
     }
     // support integer type quantization matmul
     return any_of(srcType(config), u8, i8) && any_of(weiType(config), u8, i8);
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
-// Dense f32/bf16/f16, static quantized int8 (u8/i8 x i8), mixed-float weights, and non-DQ u8/u4 weight decompression FC
-// with shared constant weights (AVX2+) routed to existing matmul_dnnl.
+// Dense f32/bf16/f16, static quantized int8 (u8/i8 x i8), mixed-float weights, and non-DQ u8/i8/u4/i4 weight
+// decompression FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
 // Supports arbitrary input rank >= 2, shared 2D weights with optional leading unit dims ([1..., OC, IC]),
 // mismatched src/dst ranks (dstRank >= srcRank), and dynamic output channel (dst.back() == UNDEFINED_DIM).
 // Configurations rejected below remain on their existing routes (primarily legacy fullyconnected_dnnl).
 //
 // TODOs for legacy FC rules not yet migrated here:
-// 1. Weights & quantization: dynamic weight shapes, other weight decompression types (i8/i4/nf4/f4e2m1/u2/u3),
+// 1. Weights & quantization: dynamic weight shapes, other weight decompression types (nf4/f4e2m1/u2/u3),
 //    dynamic quantization, and automatic sparse weights (P5).
 // 2. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
 //    and non-unit higher-rank weights (batched 3D weights are already handled by matmul_dnnl below).
@@ -250,8 +246,8 @@ static bool supportsDenseMatMul(const FCConfig& config) {
     const auto dstPrc = dstType(config);
     // Match dense f32/bf16/f16, static quantized u8/i8 x i8, mixed-float weights
     // (f32 x f16/bf16 for both LLM decompression and non-LLM upconversion, bf16 x f16, f16 x bf16),
-    // and non-DQ u8/u4 weight decompression entries in dnnlMatMulTypeMapping;
-    // keep DQ and other integer/fp4 weight decompression on existing routes.
+    // and non-DQ u8/i8/u4/i4 weight decompression entries in dnnlMatMulTypeMapping;
+    // keep DQ and other weight decompression (nf4/f4e2m1/u2/u3) on existing routes.
     const bool isF32Dense = all_of(f32, srcPrc, weiPrc, dstPrc);
     const bool isBF16Dense = srcPrc == bf16 && any_of(weiPrc, bf16, f32) && any_of(dstPrc, bf16, f32);
     const bool isF16Dense = srcPrc == f16 && weiPrc == f16 && any_of(dstPrc, f16, f32);
@@ -262,7 +258,8 @@ static bool supportsDenseMatMul(const FCConfig& config) {
                                      config.descs.count(ARG_WEI | ARG_ATTR_SCALES) == 0 &&
                                      config.descs.count(ARG_WEI | ARG_ATTR_ZERO_POINTS) == 0;
     const bool isIntWeightsDecompression =
-        any_of(weiPrc, u8, u4) && config.attrs.dynamicQuantizationGroupSize == 0 &&
+        DnnlMatMulPrimitive::isSupportedIntWeightsDecompressionType(weiPrc) &&
+        config.attrs.dynamicQuantizationGroupSize == 0 &&
         DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcPrc, weiPrc, config.attrs.modelType) &&
         ((srcPrc == f32 && dstPrc == f32) || (srcPrc == bf16 && any_of(dstPrc, bf16, f32)) ||
          (srcPrc == f16 && any_of(dstPrc, f16, f32)));
@@ -299,8 +296,9 @@ static bool supportsDenseMatMul(const FCConfig& config) {
         return false;
     }
     if (isIntWeightsDecompression) {
-        // oneDNN rejects sub-byte (u4) memory descriptors when a non-unit stride is odd.
-        if (weiPrc == u4 && ((oc > 1 && ic % 2 != 0) || (config.attrs.weightsNonTransposed && ic > 1 && oc % 2 != 0))) {
+        // oneDNN rejects sub-byte memory descriptors when a non-unit stride is odd.
+        if (weiPrc.bitwidth() < 8 &&
+            ((oc > 1 && ic % 2 != 0) || (config.attrs.weightsNonTransposed && ic > 1 && oc % 2 != 0))) {
             return false;
         }
         const auto getValidDecompGroupSize = [&](const int arg, std::optional<Dim>& groupedK) {

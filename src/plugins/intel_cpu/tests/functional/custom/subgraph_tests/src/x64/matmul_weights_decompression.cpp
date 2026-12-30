@@ -279,45 +279,52 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_amx,
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_u8_u4,
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_int,
                          MatmulWeightsDecompression,
                          ::testing::Combine(::testing::ValuesIn(input_shapes_basic),
-                                            ::testing::Values(ov::element::u8, ov::element::u4),
+                                            ::testing::Values(ov::element::u8,
+                                                              ov::element::i8,
+                                                              ov::element::u4,
+                                                              ov::element::i4),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(true),
                                             ::testing::Values(DecompressionType::full),
-                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty, DecompressionType::full),
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(filter_additional_config_fp16()),
                                             ::testing::ValuesIn(fusing_params),
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_bf16_u8_u4,
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_bf16_int,
                          MatmulWeightsDecompression,
                          ::testing::Combine(::testing::ValuesIn(input_shapes_basic),
-                                            ::testing::Values(ov::element::u8, ov::element::u4),
+                                            ::testing::Values(ov::element::u8,
+                                                              ov::element::i8,
+                                                              ov::element::u4,
+                                                              ov::element::i4),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(true),
                                             ::testing::Values(DecompressionType::full),
-                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty, DecompressionType::full),
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(filter_additional_config_bf16()),
                                             ::testing::ValuesIn(fusing_params),
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
-// oneDNN rejects sub-byte (u4) weight descriptors with odd inner stride (IC), so these must fall back to folded weights.
-const std::vector<MatMulDecompressionShapeParams> input_shapes_odd_ic_u4 = {
+// oneDNN rejects sub-byte (u4/i4) weight descriptors with odd inner stride (IC), so these must fall back to folded
+// weights.
+const std::vector<MatMulDecompressionShapeParams> input_shapes_odd_ic_subbyte = {
     {{{}, {{1, 4, 33}}}, {33, 32}},
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_odd_ic_u4_not_supported,
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_odd_ic_subbyte_not_supported,
                          MatmulWeightsDecompression,
-                         ::testing::Combine(::testing::ValuesIn(input_shapes_odd_ic_u4),
-                                            ::testing::Values(ov::element::u4),
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_odd_ic_subbyte),
+                                            ::testing::Values(ov::element::u4, ov::element::i4),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(true),

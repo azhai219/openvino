@@ -321,10 +321,17 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
             dnnlpoc.appendDecompressionScales(it->second, !weightsNonTransposed, dstPrc, normWeiDims);
         }
         if (auto it = memory.find(ARG_WEI | ARG_ATTR_ZERO_POINTS); it != memory.end()) {
-            // TODO: clarify oneDNN requirements on ZP precision
-            auto zp = it->second;
-            auto zpPrc = zp->getPrecision();
-            auto dstPrc = any_of(zpPrc, i32, i8, u8, i4, u4) ? zpPrc : i32;
+            const auto& zp = it->second;
+            const auto zpPrc = zp->getPrecision();
+            // Upconvert 4-bit ZPs to 8-bit: oneDNN rejects u4/s4 descriptors with odd inner strides.
+            ov::element::Type dstPrc = i32;
+            if (zpPrc == u4) {
+                dstPrc = u8;
+            } else if (zpPrc == i4) {
+                dstPrc = i8;
+            } else if (any_of(zpPrc, i32, i8, u8)) {
+                dstPrc = zpPrc;
+            }
             dnnlpoc.appendDecompressionZeroPoints(zp, !weightsNonTransposed, dstPrc, normWeiDims);
         }
     }

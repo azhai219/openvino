@@ -756,11 +756,30 @@ static MemoryPtr prepackDecompressionParams(const MemoryCPtr& paramsPtr,
     auto dstMem = std::make_shared<Memory>(engine, dstMemoryDesc);
     auto srcFormat = needTranspose ? dnnl::memory::format_tag::oi : dnnl::memory::format_tag::io;
 
-    DnnlBlockedMemoryDesc srcMemoryDesc(
-        dstShape,
-        DnnlExtensionUtils::ElementTypeToDataType(paramsPtr->getDescPtr()->getPrecision()),
-        srcFormat);
-    auto srcMem = std::make_shared<Memory>(engine, srcMemoryDesc, paramsPtr->getData());
+    auto srcPrc = paramsPtr->getDescPtr()->getPrecision();
+    std::vector<uint8_t> unpackedSrc;
+    void* srcData = paramsPtr->getData();
+    if (any_of(srcPrc, ov::element::u4, ov::element::i4)) {
+        // oneDNN rejects sub-byte memory descriptors with odd inner strides (e.g. odd G or OC).
+        // Unpack densely-packed 4-bit params to 8-bit before creating the oneDNN descriptor.
+        const auto unpackedPrc = srcPrc == ov::element::u4 ? ov::element::u8 : ov::element::i8;
+        const size_t numElems = OC * G;
+        if (!needTranspose && unpackedPrc == dstPrc) {
+            if (numElems > 0) {
+                cpu_convert(srcData, dstMem->getData(), srcPrc, unpackedPrc, numElems);
+            }
+            return dstMem;
+        }
+        unpackedSrc.resize(numElems);
+        if (numElems > 0) {
+            cpu_convert(srcData, unpackedSrc.data(), srcPrc, unpackedPrc, numElems);
+        }
+        srcPrc = unpackedPrc;
+        srcData = unpackedSrc.data();
+    }
+
+    DnnlBlockedMemoryDesc srcMemoryDesc(dstShape, DnnlExtensionUtils::ElementTypeToDataType(srcPrc), srcFormat);
+    auto srcMem = std::make_shared<Memory>(engine, srcMemoryDesc, srcData);
 
     dstMem->load(*srcMem, true, false);
     return dstMem;

@@ -97,7 +97,7 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes()
     using ov::element::Type_t;
 
 #if defined(OPENVINO_ARCH_X86_64)
-    // f16 is accepted only for fp8 and non-DQ u8 weights, see isSupportedCompressedOperation()
+    // f16 is accepted only for fp8 and non-DQ u8/u4 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
 #elif defined(OV_CPU_WITH_KLEIDIAI)
     return {Type_t::f32};
@@ -189,16 +189,24 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             return IC >= 4 && OC != 1;
         }
 
-        const bool isU8MatMulDecompression =
-            weightsPrecision == ov::element::u8 && config.fcDynamicQuantizationGroupSize == 0;
-        // Integer weights decompression with f16 input is only supported via dnnl::matmul
-        // (currently enabled for non-DQ u8 on AVX512-FP16+).
-        if (op->get_input_element_type(DATA) == ov::element::f16 &&
-            !(isU8MatMulDecompression && ov::with_cpu_x86_avx512_core_fp16())) {
+        const bool isMatMulWeightsDecompression =
+            any_of(weightsPrecision, ov::element::u8, ov::element::u4) && config.fcDynamicQuantizationGroupSize == 0;
+        if (isMatMulWeightsDecompression) {
+            if (!DnnlMatMulPrimitive::useWeightsDecompressionImpl(op->get_input_element_type(DATA),
+                                                                  weightsPrecision,
+                                                                  config.modelType)) {
+                return false;
+            }
+            // oneDNN rejects sub-byte (u4) weight descriptors with odd inner stride (IC).
+            if (weightsPrecision == ov::element::u4 && IC % 2 != 0) {
+                return false;
+            }
+        } else if (op->get_input_element_type(DATA) == ov::element::f16) {
+            // Integer weights decompression with f16 input is only supported via dnnl::matmul.
             return false;
         }
 
-        if (!isU8MatMulDecompression && ov::with_cpu_x86_avx512_core_amx() &&
+        if (!isMatMulWeightsDecompression && ov::with_cpu_x86_avx512_core_amx() &&
             config.inferencePrecision == ov::element::bf16) {
             // OneDNN AMX IP implementation has limited shapes support due to performance considerations. As a
             // current solution conditions below are copied from OneDNN to make sure correct IP impl will be
@@ -217,7 +225,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             return false;
         }
 
-        if (isU8MatMulDecompression && !DnnlMatMulPrimitive::isSupportedDecompressionGroupSize(group_size, IC)) {
+        if (isMatMulWeightsDecompression && !DnnlMatMulPrimitive::isSupportedDecompressionGroupSize(group_size, IC)) {
             return false;
         }
 

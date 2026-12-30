@@ -54,6 +54,15 @@ std::vector<ov::AnyMap> filter_additional_config_fp16() {
     return additional_config;
 }
 
+std::vector<ov::AnyMap> filter_additional_config_bf16() {
+    std::vector<ov::AnyMap> additional_config = {};
+    if (ov::with_cpu_x86_bfloat16()) {
+        additional_config.push_back(
+            {{ov::hint::dynamic_quantization_group_size(0), ov::hint::inference_precision(ov::element::bf16)}});
+    }
+    return additional_config;
+}
+
 const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
 const std::vector<ov::test::ElementType> weights_precisions = {ov::element::u8,
                                                                ov::element::u4,
@@ -270,10 +279,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_amx,
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_u8,
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_u8_u4,
                          MatmulWeightsDecompression,
                          ::testing::Combine(::testing::ValuesIn(input_shapes_basic),
-                                            ::testing::Values(ov::element::u8),
+                                            ::testing::Values(ov::element::u8, ov::element::u4),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(true),
@@ -283,6 +292,41 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp16_u8,
                                             ::testing::ValuesIn(filter_additional_config_fp16()),
                                             ::testing::ValuesIn(fusing_params),
                                             ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_bf16_u8_u4,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_basic),
+                                            ::testing::Values(ov::element::u8, ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(filter_additional_config_bf16()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+// oneDNN rejects sub-byte (u4) weight descriptors with odd inner stride (IC), so these must fall back to folded weights.
+const std::vector<MatMulDecompressionShapeParams> input_shapes_odd_ic_u4 = {
+    {{{}, {{1, 4, 33}}}, {33, 32}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_odd_ic_u4_not_supported,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_odd_ic_u4),
+                                            ::testing::Values(ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(filter_additional_config_basic()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_amx_u2,

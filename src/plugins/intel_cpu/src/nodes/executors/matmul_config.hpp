@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "config.h"
 #include "executor_config.hpp"
 #include "post_ops.hpp"
 
@@ -20,6 +21,7 @@ struct MatMulAttrs {
     bool sparseWeights = false;
     bool constantWeights = false;
     bool fcSemantic = false;
+    Config::ModelType modelType = Config::ModelType::Unknown;
 
     uint64_t dynamicQuantizationGroupSize = 0;
 

@@ -220,44 +220,43 @@ static const TypeMapping dnnlMatMulTypeMapping {
     return any_of(srcType(config), u8, i8) && any_of(weiType(config), u8, i8);
 }
 
-struct CreateOptimalConfigDefault {
-    std::optional<ConvConfig> operator()(const ConvConfig& config) const {
-        return createOptimalConfigCommon(config, dnnlMatMulTypeMapping, dnnlFCLayoutConfig, fcMappingNotation);
-    }
-};
-
 #if defined(OPENVINO_ARCH_X86_64)
-// Dense f32/bf16/f16 FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
+// Dense f32/bf16/f16 and static quantized int8 (u8/i8 x i8) FC with shared constant weights (AVX2+) routed to
+// existing matmul_dnnl.
 // Supports arbitrary input rank >= 2, shared 2D weights with optional leading unit dims ([1..., OC, IC]),
 // mismatched src/dst ranks (dstRank >= srcRank), and dynamic output channel (dst.back() == UNDEFINED_DIM).
 // Configurations rejected below remain on their existing routes (primarily legacy fullyconnected_dnnl).
 //
 // TODOs for legacy FC rules not yet migrated here:
-// 1. Precisions: static INT8 and other mixed-precision configs (P4).
-// 2. Weights & quantization: dynamic weight shapes, weight decompression,
-//    dynamic quantization (DQ scales), and automatic sparse weights (P5).
-// 3. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
+// 1. Weights & quantization: dynamic weight shapes, weight decompression,
+//    dynamic quantization, and automatic sparse weights (P5).
+// 2. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
 //    and non-unit higher-rank weights (batched 3D weights are already handled by matmul_dnnl below).
-// 4. Bias: non-float, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
-// 5. Post-ops:
-//    - FakeQuantize modes other than quantization_dequantization (quantization_only, binarization).
+// 3. Bias: unsupported precision, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
+// 4. Post-ops:
 //    - Other post-op types (SumPostOp, DepthwiseConvolutionPostOp, general binary post-ops).
-//    - Rank >= 4 per-channel post-ops: legacy FullyConnected::getFusingAxis() maps rank-4 to axis 1
-//      (not last axis 3), and FakeQuantize::isSupportedOperation() rejects per-channel axis >= 3.
-static bool supportsFloatDenseMatMul(const FCConfig& config) {
-    if (!hasAvx2Support() || !config.attrs.dqScales.empty() || srcRank(config) < 2 || weiRank(config) < 2 ||
-        dstRank(config) < srcRank(config)) {
+//    - Rank >= 4 per-channel ScaleShift post-ops: legacy FullyConnected::getFusingAxis() maps rank-4 to axis 1
+//      (not last axis 3).
+static bool supportsDenseMatMul(const FCConfig& config) {
+    if (!hasAvx2Support() || srcRank(config) < 2 || weiRank(config) < 2 || dstRank(config) < srcRank(config)) {
         return false;
     }
     const auto srcPrc = srcType(config);
     const auto weiPrc = weiType(config);
     const auto dstPrc = dstType(config);
-    // Match dense f32/bf16/f16 entries in dnnlMatMulTypeMapping; keep weight decompression (e.g. f32 x f16/bf16)
-    // and INT8 configs on their existing routes.
+    // Match dense f32/bf16/f16, static quantized u8/i8 x i8, and mixed-float weight entries
+    // (f32 x f16/bf16 for both LLM decompression and non-LLM upconversion, bf16 x f16, f16 x bf16)
+    // in dnnlMatMulTypeMapping; keep integer/fp4 weight decompression on existing routes.
     const bool isF32Dense = all_of(f32, srcPrc, weiPrc, dstPrc);
     const bool isBF16Dense = srcPrc == bf16 && any_of(weiPrc, bf16, f32) && any_of(dstPrc, bf16, f32);
     const bool isF16Dense = srcPrc == f16 && weiPrc == f16 && any_of(dstPrc, f16, f32);
-    if (!isF32Dense && !isBF16Dense && !isF16Dense) {
+    const bool isINT8Dense = any_of(srcPrc, u8, i8) && weiPrc == i8 && any_of(dstPrc, u8, i8, i32, bf16, f16, f32);
+    const bool isMixedFloatWeights = ((srcPrc == f32 && any_of(weiPrc, f16, bf16)) ||
+                                      (srcPrc == bf16 && weiPrc == f16) || (srcPrc == f16 && weiPrc == bf16)) &&
+                                     any_of(dstPrc, f32, bf16, f16) &&
+                                     config.descs.count(ARG_WEI | ARG_ATTR_SCALES) == 0 &&
+                                     config.descs.count(ARG_WEI | ARG_ATTR_ZERO_POINTS) == 0;
+    if (!isF32Dense && !isBF16Dense && !isF16Dense && !isINT8Dense && !isMixedFloatWeights) {
         return false;
     }
     // TODO: migrate dynamic weight shapes.
@@ -288,9 +287,15 @@ static bool supportsFloatDenseMatMul(const FCConfig& config) {
         })) {
         return false;
     }
-    // TODO: rank >= 4 per-channel post-ops are rejected because legacy FC fusing axis is not the last axis
-    // at rank 4 and FakeQuantize::isSupportedOperation() only allows per-channel axes 1 and 2.
-    const auto validPostOpParameter = [&](const std::vector<float>& values) {
+    if (!config.attrs.dqScales.empty() && config.attrs.dqScales.size() != 1 && config.attrs.dqScales.size() != oc) {
+        return false;
+    }
+    const auto validFqParameter = [&](const std::vector<float>& values) {
+        return values.size() == 1 || values.size() == oc;
+    };
+    // TODO: rank >= 4 per-channel ScaleShift post-ops are rejected because legacy FC fusing axis is not the last
+    // axis at rank 4.
+    const auto validScaleShiftParameter = [&](const std::vector<float>& values) {
         return values.size() == 1 || (dstRank(config) <= 3 && values.size() == oc);
     };
     for (const auto& postOp : config.attrs.postOps) {
@@ -302,18 +307,19 @@ static bool supportsFloatDenseMatMul(const FCConfig& config) {
             case ScaleShiftPostOp::Type::prelu:
             case ScaleShiftPostOp::Type::multiply:
             case ScaleShiftPostOp::Type::divide:
-                if (!validPostOpParameter(scaleShift->scales())) {
+                if (!validScaleShiftParameter(scaleShift->scales())) {
                     return false;
                 }
                 break;
             case ScaleShiftPostOp::Type::add:
             case ScaleShiftPostOp::Type::subtract:
-                if (!validPostOpParameter(scaleShift->shifts())) {
+                if (!validScaleShiftParameter(scaleShift->shifts())) {
                     return false;
                 }
                 break;
             case ScaleShiftPostOp::Type::muladd:
-                if (!validPostOpParameter(scaleShift->scales()) || !validPostOpParameter(scaleShift->shifts())) {
+                if (!validScaleShiftParameter(scaleShift->scales()) ||
+                    !validScaleShiftParameter(scaleShift->shifts())) {
                     return false;
                 }
                 break;
@@ -321,11 +327,12 @@ static bool supportsFloatDenseMatMul(const FCConfig& config) {
                 return false;
             }
         } else if (const auto* fq = std::any_cast<FakeQuantizePostOp>(&postOp)) {
-            // TODO: migrate quantization_only / binarization FakeQuantize modes.
-            if (fq->type() != FakeQuantizePostOp::Type::quantization_dequantization ||
-                !validPostOpParameter(fq->cropLow()) || !validPostOpParameter(fq->cropHigh()) ||
-                !validPostOpParameter(fq->inputScale()) || !validPostOpParameter(fq->inputShift()) ||
-                !validPostOpParameter(fq->outputScale()) || !validPostOpParameter(fq->outputShift())) {
+            if (!any_of(fq->type(),
+                        FakeQuantizePostOp::Type::quantization_dequantization,
+                        FakeQuantizePostOp::Type::quantization_only) ||
+                !validFqParameter(fq->cropLow()) || !validFqParameter(fq->cropHigh()) ||
+                !validFqParameter(fq->inputScale()) || !validFqParameter(fq->inputShift()) ||
+                !validFqParameter(fq->outputScale()) || !validFqParameter(fq->outputShift())) {
                 return false;
             }
         } else {
@@ -335,8 +342,10 @@ static bool supportsFloatDenseMatMul(const FCConfig& config) {
     }
     if (hasBias(config)) {
         const auto& bias = config.descs.at(ARG_BIAS);
-        // TODO: migrate non-float, dynamic, and rank > 2 bias shapes.
-        if (!biaType(config).is_real() || bias->getShape().isDynamic()) {
+        const bool validBiasType =
+            any_of(biaType(config), f32, bf16, f16) || (isINT8Dense && any_of(biaType(config), u8, i8, i32));
+        // TODO: migrate unsupported precision, dynamic, and rank > 2 bias shapes.
+        if (!validBiasType || bias->getShape().isDynamic()) {
             return false;
         }
         const auto& biasDims = bias->getShape().getStaticDims();
@@ -587,7 +596,7 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
 #if defined(OPENVINO_ARCH_X86_64)
-                if (supportsFloatDenseMatMul(config)) {
+                if (supportsDenseMatMul(config)) {
                     return true;
                 }
 #endif
@@ -612,19 +621,15 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             [](const FCAttrs& attrs,
                const MemoryArgs& memory,
                const ExecutorContext::CPtr& context) -> ExecutorPtr {
-                const bool hasBias = !memory.at(ARG_BIAS)->getDesc().empty();
-                MatMulAttrs matMulAttrs {
-                    false,
-                    true,
-                    hasBias,
-                    attrs.weightsNonTransposed,
-                    false,
-                    true,
-                    true,
-                    0,
-                    {},
-                    attrs.postOps
-                };
+                MatMulAttrs matMulAttrs;
+                matMulAttrs.transposeB = true;
+                matMulAttrs.withBias = !memory.at(ARG_BIAS)->getDesc().empty();
+                matMulAttrs.weightsNonTransposed = attrs.weightsNonTransposed;
+                matMulAttrs.constantWeights = attrs.constantWeights;
+                matMulAttrs.fcSemantic = true;
+                matMulAttrs.modelType = attrs.modelType;
+                matMulAttrs.dqScales = attrs.dqScales;
+                matMulAttrs.postOps = attrs.postOps;
 
                 return std::make_shared<
                     DnnlExecutor<DnnlMatMulPrimitive, MatMulAttrs, DnnlShapeAgnosticData,

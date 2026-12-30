@@ -14,7 +14,6 @@
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
 #include "nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp"
 #include "nodes/executors/executor.hpp"
-#include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/matmul_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
@@ -34,6 +33,7 @@ class DnnlMatMulPrimitive {
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
+        Config::ModelType modelType = Config::ModelType::Unknown;
 
         [[nodiscard]] size_t hash() const;
         bool operator==(const Key& rhs) const;
@@ -68,14 +68,11 @@ public:
         return m_implType;
     }
 
-    static bool useWeightsDecompressionImpl(ov::element::Type inputType, ov::element::Type weightsType);
+    static bool useWeightsDecompressionImpl(ov::element::Type inputType,
+                                            ov::element::Type weightsType,
+                                            Config::ModelType modelType = Config::ModelType::Unknown);
 
     static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
-                                                            const MemoryArgs& memory,
-                                                            const ExecutorContext::CPtr& context,
-                                                            bool cacheWeights);
-
-    static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const FCAttrs& fcAttrs,
                                                             const MemoryArgs& memory,
                                                             const ExecutorContext::CPtr& context,
                                                             bool cacheWeights);

@@ -101,6 +101,7 @@ private:
     void updateSrcMemory(const DnnlMemoryDescPtr& memDesc, const PrimitivePtr primitive, const MemoryPtr& memory) {
         const auto& primMemDesc = primitive->srcDesc();
         if (memDesc->isCompatible(*primMemDesc)) {
+            resetSrcMemoryDataHandle = false;
             m_primArgs[DNNL_ARG_SRC] = memory->getPrimitive();
         } else {
             resetSrcMemoryDataHandle = true;
@@ -113,6 +114,7 @@ private:
     void updateDstMemory(const DnnlMemoryDescPtr& memDesc, const PrimitivePtr primitive, const MemoryPtr& memory) {
         const auto& primMemDesc = primitive->dstDesc();
         if (memDesc->isCompatible(*primMemDesc)) {
+            resetDstMemoryDataHandle = false;
             m_primArgs[DNNL_ARG_DST] = memory->getPrimitive();
         } else {
             resetDstMemoryDataHandle = true;

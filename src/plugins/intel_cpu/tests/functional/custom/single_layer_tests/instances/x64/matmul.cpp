@@ -202,11 +202,32 @@ std::vector<CPUSpecificParams> filterSpecificParams_Brgemm_Small_K() {
     return specificParams;
 }
 
-const std::vector<ShapeRelatedParams> IS2D_Brgemm_smoke = {
+std::vector<CPUSpecificParams> filterSpecificParams_Brgemm_M1_F32() {
+    std::vector<CPUSpecificParams> specificParams;
+    // oneDNN matmul dispatches M == 1 f32 to the brgemv kernel, which only instantiates avx2.
+    if (with_cpu_x86_avx2()) {
+        specificParams.push_back(CPUSpecificParams{{}, {}, {"brgemm_avx2"}, "brgemm_avx2"});
+    }
+
+    return specificParams;
+}
+
+std::vector<ov::AnyMap> filterAdditionalConfig_Brgemm_BF16() {
+    std::vector<ov::AnyMap> additionalConfig;
+    if (with_cpu_x86_bfloat16() || with_cpu_x86_avx2_vnni_2()) {
+        additionalConfig.push_back({ov::hint::inference_precision(ov::element::bf16)});
+    }
+
+    return additionalConfig;
+}
+
+const std::vector<ShapeRelatedParams> IS2D_Brgemm_M1_smoke = {
     // needed by 'IS2D_Brgconv1x1_smoke'
     {static_shapes_to_test_representation({{1, 120}, {120, 120}}), {true, false}},
     {static_shapes_to_test_representation({{1, 128}, {128, 166}}), {true, false}},
+};
 
+const std::vector<ShapeRelatedParams> IS2D_Brgemm_smoke = {
     {static_shapes_to_test_representation({{59, 16}, {16, 120}}), {true, false}},
     {static_shapes_to_test_representation({{59, 16}, {16, 120}}), {true, true}},
 
@@ -290,6 +311,33 @@ const auto fullyConnectedParams2D_Brgemm_FP16_smoke =
                        ::testing::Values(ov::test::utils::DEVICE_CPU),
                        ::testing::Values(cpu_f16_plugin_config));
 
+const auto fullyConnectedParams2D_Brgemm_M1_F32_smoke =
+    ::testing::Combine(::testing::ValuesIn(IS2D_Brgemm_M1_smoke),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(ov::AnyMap{}));
+
+const auto fullyConnectedParams2D_Brgemm_M1_BF16_smoke =
+    ::testing::Combine(::testing::ValuesIn(IS2D_Brgemm_M1_smoke),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::ValuesIn(filterAdditionalConfig_Brgemm_BF16()));
+
+const auto fullyConnectedParams2D_Brgemm_M1_FP16_smoke =
+    ::testing::Combine(::testing::ValuesIn(IS2D_Brgemm_M1_smoke),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(cpu_f16_plugin_config));
+
 const auto testParams2D_Brgemm_smoke = ::testing::Combine(fullyConnectedParams2D_Brgemm_smoke,
                                              ::testing::Values(MatMulNodeType::FullyConnected),
                                              ::testing::ValuesIn(fusingParamsSet2D_Brgemm_smoke),
@@ -300,8 +348,26 @@ const auto testParams2D_Brgemm_FP16_smoke = ::testing::Combine(fullyConnectedPar
                                              ::testing::ValuesIn(fusingParamsSet2D_Brgemm_smoke),
                                              ::testing::ValuesIn(filterCPUInfoForDeviceWithFP16(specificParams_FP16)));
 
+const auto testParams2D_Brgemm_M1_F32_smoke = ::testing::Combine(fullyConnectedParams2D_Brgemm_M1_F32_smoke,
+                                             ::testing::Values(MatMulNodeType::FullyConnected),
+                                             ::testing::ValuesIn(fusingParamsSet2D_Brgemm_smoke),
+                                             ::testing::ValuesIn(filterSpecificParams_Brgemm_M1_F32()));
+
+const auto testParams2D_Brgemm_M1_BF16_smoke = ::testing::Combine(fullyConnectedParams2D_Brgemm_M1_BF16_smoke,
+                                             ::testing::Values(MatMulNodeType::FullyConnected),
+                                             ::testing::ValuesIn(fusingParamsSet2D_Brgemm_smoke),
+                                             ::testing::ValuesIn(filterSpecificParams_Brgemm(true)));
+
+const auto testParams2D_Brgemm_M1_FP16_smoke = ::testing::Combine(fullyConnectedParams2D_Brgemm_M1_FP16_smoke,
+                                             ::testing::Values(MatMulNodeType::FullyConnected),
+                                             ::testing::ValuesIn(fusingParamsSet2D_Brgemm_smoke),
+                                             ::testing::ValuesIn(filterCPUInfoForDeviceWithFP16(specificParams_FP16)));
+
 INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_Brgemm, MatMulLayerCPUTest, testParams2D_Brgemm_smoke, MatMulLayerCPUTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_Brgemm_FP16, MatMulLayerCPUTest, testParams2D_Brgemm_FP16_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_Brgemm_M1, MatMulLayerCPUTest, testParams2D_Brgemm_M1_F32_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_Brgemm_M1_BF16, MatMulLayerCPUTest, testParams2D_Brgemm_M1_BF16_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_Brgemm_M1_FP16, MatMulLayerCPUTest, testParams2D_Brgemm_M1_FP16_smoke, MatMulLayerCPUTest::getTestCaseName);
 
 const std::vector<ShapeRelatedParams> IS_brgemm_small_k_smoke = {
         {static_shapes_to_test_representation({{55, 12}, {12, 55}}), {false, true}},

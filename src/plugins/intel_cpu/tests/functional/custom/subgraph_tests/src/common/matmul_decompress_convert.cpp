@@ -6,8 +6,14 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/fusing_test_utils.hpp"
 #include "transformations/rt_info/decompression.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/transpose.hpp"
 #include "utils/general_utils.h"
 
 using namespace CPUTestUtils;
@@ -627,6 +633,142 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_FP16_3,
                          testParams2D_FP16_3_smoke,
                          MatMulDecompressConvertTest3::getTestCaseName);
 
+}  // namespace
+
+using MatMulDecompressConvertLLMParams = std::tuple<std::vector<InputShape>,  // input shapes
+                                                    ElementType,              // weights precision (f16 / bf16)
+                                                    bool,                     // with bias
+                                                    CPUSpecificParams>;
+
+class MatMulDecompressConvertLLMTest : public testing::WithParamInterface<MatMulDecompressConvertLLMParams>,
+                                       virtual public SubgraphBaseTest,
+                                       public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<MatMulDecompressConvertLLMParams>& obj) {
+        const auto& [inputShapes, weiConstElemType, withBias, cpuParams] = obj.param;
+        std::ostringstream result;
+        result << "IS=(";
+        for (const auto& shape : inputShapes) {
+            result << ov::test::utils::partialShape2str({shape.first}) << "_";
+        }
+        result << ")_TS=";
+        for (const auto& shape : inputShapes) {
+            result << "(";
+            if (!shape.second.empty()) {
+                for (const auto& itr : shape.second) {
+                    result << ov::test::utils::vec2str(itr);
+                }
+            }
+            result << ")";
+        }
+        result << "_weiPrc=" << weiConstElemType;
+        result << "_bias=" << (withBias ? "true" : "false");
+        result << CPUTestsBase::getTestCaseName(cpuParams);
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        const auto& [inputShapes, weiConstElemType, withBias, cpuParams] = this->GetParam();
+        std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
+
+        init_input_shapes(inputShapes);
+
+        inType = outType = ElementType::f32;
+        expectedWeiConstElemType = weiConstElemType;
+        selectedType = makeSelectedTypeStr(selectedType, outType);
+
+        auto param = std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[0]);
+        const size_t ic = static_cast<size_t>(inputDynamicShapes[0][2].get_length());
+        const size_t oc = ic;
+        const size_t numHeads = 2;
+        const size_t headDim = oc / numHeads;
+
+        std::shared_ptr<ov::Node> weights = ov::test::utils::make_constant(weiConstElemType, ov::Shape{oc, ic});
+        weights = std::make_shared<ov::op::v0::Convert>(weights, ElementType::f32);
+        mark_as_decompression(weights);
+
+        std::shared_ptr<ov::Node> fcOut = std::make_shared<ov::op::v0::MatMul>(param, weights, false, true);
+        if (withBias) {
+            auto bias = ov::test::utils::make_constant(ElementType::f32, ov::Shape{1, 1, oc});
+            fcOut = std::make_shared<ov::op::v1::Add>(fcOut, bias);
+        }
+
+        auto reshapePattern = ov::op::v0::Constant::create(ElementType::i64,
+                                                           ov::Shape{4},
+                                                           std::vector<int64_t>{0, 0, static_cast<int64_t>(numHeads),
+                                                                                static_cast<int64_t>(headDim)});
+        auto reshaped = std::make_shared<ov::op::v1::Reshape>(fcOut, reshapePattern, true);
+        auto perm = ov::op::v0::Constant::create(ElementType::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 1, 3});
+        auto qkv = std::make_shared<ov::op::v1::Transpose>(reshaped, perm);
+
+        auto kvShape = ov::PartialShape{1, static_cast<int64_t>(numHeads), -1, static_cast<int64_t>(headDim)};
+        auto initVal = ov::op::v0::Constant::create(ElementType::f32, ov::Shape{1, numHeads, 0, headDim}, {});
+        auto kVarInfo = ov::op::util::VariableInfo{kvShape, ElementType::f32, "k_cache"};
+        auto vVarInfo = ov::op::util::VariableInfo{kvShape, ElementType::f32, "v_cache"};
+        auto kVar = std::make_shared<ov::op::util::Variable>(kVarInfo);
+        auto vVar = std::make_shared<ov::op::util::Variable>(vVarInfo);
+
+        auto kPast = std::make_shared<ov::op::v6::ReadValue>(initVal, kVar);
+        auto vPast = std::make_shared<ov::op::v6::ReadValue>(initVal, vVar);
+        auto kConcat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{kPast, qkv}, 2);
+        auto vConcat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{vPast, qkv}, 2);
+        auto kAssign = std::make_shared<ov::op::v6::Assign>(kConcat, kVar);
+        auto vAssign = std::make_shared<ov::op::v6::Assign>(vConcat, vVar);
+
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(qkv, kConcat, vConcat, false);
+        auto result = std::make_shared<ov::op::v0::Result>(sdpa);
+
+        function = std::make_shared<ov::Model>(ov::ResultVector{result},
+                                               ov::SinkVector{kAssign, vAssign},
+                                               ov::ParameterVector{param},
+                                               "MatMulDecompressConvertLLM");
+    }
+
+    void infer() override {
+        SubgraphBaseTest::infer();
+        inferRequest.reset_state();
+    }
+
+    void check_execution_graph() {
+        CheckPluginRelatedResults(compiledModel, "FullyConnected");
+        CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 1);
+        CheckNumberOfNodesWithType(compiledModel, "Convert", 0);
+        const auto execGraph = compiledModel.get_runtime_model();
+        for (const auto& op : execGraph->get_ops()) {
+            const auto& rtInfo = op->get_rt_info();
+            const auto layerTypeIt = rtInfo.find(ov::exec_model_info::LAYER_TYPE);
+            if (layerTypeIt != rtInfo.end() && layerTypeIt->second.as<std::string>() == "FullyConnected") {
+                const auto weiType = op->get_input_element_type(1);
+                ASSERT_EQ(weiType, expectedWeiConstElemType);
+            }
+        }
+    }
+
+    ElementType expectedWeiConstElemType = ElementType::f32;
+};
+
+TEST_P(MatMulDecompressConvertLLMTest, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+    check_execution_graph();
+}
+
+namespace {
+const std::vector<std::vector<InputShape>> inputShapesLLM = {
+    {{{-1, -1, 32}, {{1, 4, 32}, {1, 7, 32}}}},
+};
+
+const auto testParamsLLM_smoke = ::testing::Combine(::testing::ValuesIn(inputShapesLLM),
+                                                    ::testing::Values(ElementType::f16, ElementType::bf16),
+                                                    ::testing::Values(false, true),
+                                                    ::testing::ValuesIn(filter_specific_params(false)));
+
+INSTANTIATE_TEST_SUITE_P(smoke_FC_LLM_HalfFloat,
+                         MatMulDecompressConvertLLMTest,
+                         testParamsLLM_smoke,
+                         MatMulDecompressConvertLLMTest::getTestCaseName);
 }  // namespace
 
 }  // namespace test

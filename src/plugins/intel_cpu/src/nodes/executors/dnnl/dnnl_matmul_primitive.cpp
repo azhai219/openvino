@@ -72,6 +72,8 @@ size_t DnnlMatMulPrimitive::Key::hash() const {
     seed = hash_combine(seed, transposeA);
     seed = hash_combine(seed, transposeB);
     seed = hash_combine(seed, fcSemantic);
+    seed = hash_combine(seed, sparseWeights);
+    seed = hash_combine(seed, sparseWeightsNnz);
     seed = hash_combine(seed, modelType);
 
     return seed;
@@ -94,6 +96,7 @@ bool DnnlMatMulPrimitive::Key::operator==(const Key& rhs) const {
     }
 
     result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType && fcSemantic == rhs.fcSemantic &&
+             sparseWeights == rhs.sparseWeights && sparseWeightsNnz == rhs.sparseWeightsNnz &&
              modelType == rhs.modelType && transposeA == rhs.transposeA && transposeB == rhs.transposeB;
 
     return result;
@@ -189,6 +192,8 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
                       attrs.transposeA,
                       attrs.transposeB,
                       attrs.fcSemantic,
+                      attrs.sparseWeights,
+                      attrs.sparseWeightsNnz,
                       attrs.modelType};
 
     const auto defaultImplType = shapeAgnosticData->m_implType;
@@ -358,6 +363,8 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
                                                                  const dnnl::memory::desc& outputDesc,
                                                                  const dnnl::primitive_attr& attr,
                                                                  const dnnl::engine& engine,
+                                                                 const bool useSparseWeights,
+                                                                 const size_t sparseWeightsNnz,
                                                                  const bool useWeightsDecompression,
                                                                  const bool allowEmpty) {
     auto weiDims = weightDesc.get_dims();
@@ -396,7 +403,9 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
         wdt = memory::data_type::s8;
     }
 
-    const dnnl::memory::desc weightsDesc = dnnl::memory::desc(weiDims, wdt, memory::format_tag::any);
+    const dnnl::memory::desc weightsDesc =
+        useSparseWeights ? dnnl::memory::desc::packed(weiDims, wdt, static_cast<dnnl::memory::dim>(sparseWeightsNnz))
+                         : dnnl::memory::desc(weiDims, wdt, memory::format_tag::any);
 
     return {engine, inputsDesc, weightsDesc, newBiasDesc, outputsDesc, attr, allowEmpty};
 }
@@ -445,6 +454,8 @@ static dnnl::matmul::primitive_desc createDescriptor(const dnnl::memory::desc& i
                                                      const dnnl::engine& engine,
                                                      const bool transposeA,
                                                      const bool transposeB,
+                                                     const bool useSparseWeights,
+                                                     const size_t sparseWeightsNnz,
                                                      const bool useWeightsDecompression,
                                                      const bool fcSemantic,
                                                      const bool allowEmpty) {
@@ -455,6 +466,8 @@ static dnnl::matmul::primitive_desc createDescriptor(const dnnl::memory::desc& i
                                             outputDesc,
                                             attr,
                                             engine,
+                                            useSparseWeights,
+                                            sparseWeightsNnz,
                                             useWeightsDecompression,
                                             allowEmpty);
     }
@@ -477,6 +490,8 @@ static dnnl::matmul::primitive_desc createDescriptorWithFallback(const dnnl::mem
                                                                  const dnnl::engine& engine,
                                                                  const bool transposeA,
                                                                  const bool transposeB,
+                                                                 const bool useSparseWeights,
+                                                                 const size_t sparseWeightsNnz,
                                                                  const bool useWeightsDecompression,
                                                                  const bool fcSemantic) {
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -489,6 +504,8 @@ static dnnl::matmul::primitive_desc createDescriptorWithFallback(const dnnl::mem
                                          engine,
                                          transposeA,
                                          transposeB,
+                                         useSparseWeights,
+                                         sparseWeightsNnz,
                                          useWeightsDecompression,
                                          fcSemantic,
                                          true)) {
@@ -504,11 +521,43 @@ static dnnl::matmul::primitive_desc createDescriptorWithFallback(const dnnl::mem
                                 engine,
                                 transposeA,
                                 transposeB,
+                                useSparseWeights,
+                                sparseWeightsNnz,
                                 useWeightsDecompression,
                                 fcSemantic,
                                 false);
     }
 #endif
+    if (useSparseWeights) {
+        if (auto desc = createDescriptor(inputDesc,
+                                         weightDesc,
+                                         biasDesc,
+                                         outputDesc,
+                                         attr,
+                                         engine,
+                                         transposeA,
+                                         transposeB,
+                                         true,
+                                         sparseWeightsNnz,
+                                         useWeightsDecompression,
+                                         fcSemantic,
+                                         true)) {
+            return desc;
+        }
+        return createDescriptor(inputDesc,
+                                weightDesc,
+                                biasDesc,
+                                outputDesc,
+                                attr,
+                                engine,
+                                transposeA,
+                                transposeB,
+                                false,
+                                0,
+                                useWeightsDecompression,
+                                fcSemantic,
+                                false);
+    }
     return createDescriptor(inputDesc,
                             weightDesc,
                             biasDesc,
@@ -517,6 +566,8 @@ static dnnl::matmul::primitive_desc createDescriptorWithFallback(const dnnl::mem
                             engine,
                             transposeA,
                             transposeB,
+                            useSparseWeights,
+                            sparseWeightsNnz,
                             useWeightsDecompression,
                             fcSemantic,
                             false);
@@ -532,7 +583,8 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
                                           const impl_desc_type defaultImplType,
                                           const bool transposeA,
                                           const bool transposeB,
-                                          [[maybe_unused]] const bool useSparseWeights,
+                                          const bool useSparseWeights,
+                                          const size_t sparseWeightsNnz,
                                           const bool useWeightsDecompression,
                                           const bool fcSemantic) {
     auto prim_desc = createDescriptorWithFallback(inputDesc,
@@ -543,6 +595,8 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
                                                   engine,
                                                   transposeA,
                                                   transposeB,
+                                                  useSparseWeights,
+                                                  sparseWeightsNnz,
                                                   useWeightsDecompression,
                                                   fcSemantic);
 
@@ -578,7 +632,9 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
     OPENVINO_ASSERT(prim_desc, "Failed to create matmul primitive descriptor");
     auto first_desc = dnnl::matmul::primitive_desc(prim_desc.get());
 
-    const bool found = DnnlExtensionUtils::find_implementation(prim_desc, defaultImplType);
+    const auto searchImplType =
+        defaultImplType == ov::intel_cpu::brgemm_sparse_avx512_amx ? ov::intel_cpu::brgemm_avx512_amx : defaultImplType;
+    const bool found = DnnlExtensionUtils::find_implementation(prim_desc, searchImplType);
 
     if (found) {
         return std::move(prim_desc);
@@ -734,6 +790,16 @@ bool DnnlMatMulPrimitive::isSupportedDecompressionGroupSize(const size_t groupSi
     return groupSize > 0 && ic % groupSize == 0 && (groupSize == 1 || groupSize == ic || groupSize % 16 == 0);
 }
 
+static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc) {
+    const auto implType = parse_impl_name(primDesc.impl_info_str());
+    if (implType == ov::intel_cpu::brgemm_avx512_amx &&
+        primDesc.weights_desc().get_format_kind() == memory::format_kind::sparse) {
+        return ov::intel_cpu::brgemm_sparse_avx512_amx;
+    }
+
+    return implType;
+}
+
 DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatMulAttrs& attrs,
                                                                       const MemoryArgs& memory,
                                                                       const ExecutorContext::CPtr& context,
@@ -799,7 +865,8 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
                                               impl_desc_type::undef,
                                               attrs.transposeA,
                                               attrs.transposeB,
-                                              false,
+                                              attrs.sparseWeights,
+                                              attrs.sparseWeightsNnz,
                                               useWeightsDecompression,
                                               attrs.fcSemantic);
 
@@ -815,19 +882,9 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
         (void)utils::prepareWeightsMemory(originalWeightsDesc, weightsDesc, memory.at(ARG_WEI), context);
     }
 
-    const auto defaultImpType = parse_impl_name(primDesc.impl_info_str());
+    const auto defaultImpType = implTypeFromPrimDesc(primDesc);
 
     return std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
-}
-
-static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc) {
-    const auto implType = parse_impl_name(primDesc.impl_info_str());
-    if (implType == ov::intel_cpu::brgemm_avx512_amx &&
-        primDesc.weights_desc().get_format_kind() == memory::format_kind::sparse) {
-        return ov::intel_cpu::brgemm_sparse_avx512_amx;
-    }
-
-    return implType;
 }
 
 DnnlMatMulPrimitive::DnnlMatMulPrimitive(const Key& key,
@@ -847,7 +904,8 @@ DnnlMatMulPrimitive::DnnlMatMulPrimitive(const Key& key,
           defaultImplType,
           key.transposeA,
           key.transposeB,
-          false,
+          key.sparseWeights,
+          key.sparseWeightsNnz,
           useWeightsDecompressionImpl(key.src->getPrecision(), key.wei->getPrecision(), key.modelType),
           key.fcSemantic)),
       m_implType(implTypeFromPrimDesc(m_primDesc)),

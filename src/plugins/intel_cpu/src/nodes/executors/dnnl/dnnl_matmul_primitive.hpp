@@ -33,6 +33,8 @@ class DnnlMatMulPrimitive {
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
+        bool sparseWeights = false;
+        size_t sparseWeightsNnz = 0;
         Config::ModelType modelType = Config::ModelType::Unknown;
 
         [[nodiscard]] size_t hash() const;

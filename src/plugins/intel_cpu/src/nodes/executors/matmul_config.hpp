@@ -19,6 +19,7 @@ struct MatMulAttrs {
     bool withBias = false;
     bool weightsNonTransposed = false;
     bool sparseWeights = false;
+    size_t sparseWeightsNnz = 0;
     bool constantWeights = false;
     bool fcSemantic = false;
     Config::ModelType modelType = Config::ModelType::Unknown;

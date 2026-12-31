@@ -221,15 +221,15 @@ static const TypeMapping dnnlMatMulTypeMapping {
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
-// Dense f32/bf16/f16, static quantized int8 (u8/i8 x i8), mixed-float weights, and non-DQ u8/i8/u4/i4 weight
-// decompression FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
+// Dense f32/bf16/f16, static quantized int8 (u8/i8 x i8, including AMX packed sparse weights), mixed-float weights,
+// and non-DQ u8/i8/u4/i4 weight decompression FC with shared constant weights (AVX2+) routed to existing matmul_dnnl.
 // Supports arbitrary input rank >= 2, shared 2D weights with optional leading unit dims ([1..., OC, IC]),
 // mismatched src/dst ranks (dstRank >= srcRank), and dynamic output channel (dst.back() == UNDEFINED_DIM).
 // Configurations rejected below remain on their existing routes (primarily legacy fullyconnected_dnnl).
 //
 // TODOs for legacy FC rules not yet migrated here:
 // 1. Weights & quantization: dynamic weight shapes, other weight decompression types (nf4/f4e2m1/u2/u3),
-//    dynamic quantization, and automatic sparse weights (P5).
+//    and dynamic quantization.
 // 2. Shapes: static zero-sized (empty) tensors (dynamic 0-dim at runtime is handled by Node::isExecutable()),
 //    and non-unit higher-rank weights (batched 3D weights are already handled by matmul_dnnl below).
 // 3. Bias: unsupported precision, dynamic, or rank > 2 / non-[N]/[1,N] bias shapes.
@@ -237,7 +237,7 @@ static const TypeMapping dnnlMatMulTypeMapping {
 //    - Other post-op types (SumPostOp, DepthwiseConvolutionPostOp, general binary post-ops).
 //    - Rank >= 4 per-channel ScaleShift post-ops: legacy FullyConnected::getFusingAxis() maps rank-4 to axis 1
 //      (not last axis 3).
-static bool supportsDenseMatMul(const FCConfig& config) {
+static bool supportsFcMatMul(const FCConfig& config) {
     if (!hasAvx2Support() || srcRank(config) < 2 || weiRank(config) < 2 || dstRank(config) < srcRank(config)) {
         return false;
     }
@@ -265,6 +265,9 @@ static bool supportsDenseMatMul(const FCConfig& config) {
          (srcPrc == f16 && any_of(dstPrc, f16, f32)));
     if (!isF32Dense && !isBF16Dense && !isF16Dense && !isINT8Dense && !isMixedFloatWeights &&
         !isIntWeightsDecompression) {
+        return false;
+    }
+    if (config.attrs.sparseWeights && (!isINT8Dense || !ov::with_cpu_x86_avx512_core_amx())) {
         return false;
     }
     // TODO: migrate dynamic weight shapes.
@@ -648,12 +651,12 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             // supports
             []([[maybe_unused]] const FCConfig& config) -> bool {
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
-                VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
 #if defined(OPENVINO_ARCH_X86_64)
-                if (supportsDenseMatMul(config)) {
+                if (supportsFcMatMul(config)) {
                     return true;
                 }
 #endif
+                VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
                 // fp8 decompression uses rank-2 [OC, IC] weights
                 if (any_of(weiType(config), f8e4m3, f8e5m2)) {
                     VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
@@ -679,6 +682,8 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 matMulAttrs.transposeB = true;
                 matMulAttrs.withBias = !memory.at(ARG_BIAS)->getDesc().empty();
                 matMulAttrs.weightsNonTransposed = attrs.weightsNonTransposed;
+                matMulAttrs.sparseWeights = attrs.sparseWeights;
+                matMulAttrs.sparseWeightsNnz = attrs.sparseWeightsNnz;
                 matMulAttrs.constantWeights = attrs.constantWeights;
                 matMulAttrs.fcSemantic = true;
                 matMulAttrs.modelType = attrs.modelType;

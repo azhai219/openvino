@@ -79,6 +79,25 @@ std::string DnnlMemoryDesc::serializeFormat() const {
         default:
             return "packed_undef";
         }
+    } else if (wrapped.is_sparse_desc()) {
+        if (wrapped.is_sparse_packed_desc()) {
+            const auto& sparseDesc = desc.get()->format_desc.sparse_desc;
+            const auto& blk = sparseDesc.packed_desc;
+            std::string res = "sparse_packed_nnz" + std::to_string(sparseDesc.nnz);
+            res += "_s";
+            for (int d = 0; d < desc.get()->ndims; ++d) {
+                res += "_" + std::to_string(blk.strides[d]);
+            }
+            res += "_b";
+            for (int i = 0; i < blk.inner_nblks; ++i) {
+                res += "_" + std::to_string(blk.inner_blks[i]) + "x" + std::to_string(blk.inner_idxs[i]);
+            }
+            if (wrapped.extra().flags != dnnl::impl::dnnl_memory_extra_flag_none) {
+                res += "_e" + std::to_string(wrapped.extra().flags);
+            }
+            return res;
+        }
+        return "sparse_undef";
     }
     return "undef";
 }

@@ -220,9 +220,35 @@ DnnlMemoryDescPtr DnnlExtensionUtils::makeDescriptor(const_dnnl_memory_desc_t de
     return std::shared_ptr<DnnlMemoryDesc>(new DnnlMemoryDesc(desc));
 }
 
+namespace {
+
+constexpr size_t kDnnlHandleAlignment = 64;
+
+size_t alignHandleOffset(const size_t offset) {
+    return (offset + kDnnlHandleAlignment - 1) & ~(kDnnlHandleAlignment - 1);
+}
+
+}  // namespace
+
 size_t DnnlExtensionUtils::getMemSizeForDnnlDesc(const dnnl::memory::desc& desc) {
     OPENVINO_ASSERT(IMPLICATION(desc.get_format_kind() == dnnl::memory::format_kind::blocked, desc.get()->offset0 == 0),
                     "Unexpected non zero offset for a dnnl blocked memory desc");
+
+    const int numHandles = desc.get_num_handles();
+    if (numHandles > 1) {
+        size_t totalSize = 0;
+        for (int h = 0; h < numHandles; ++h) {
+            const size_t handleSize = desc.get_size(h);
+            if (handleSize == DNNL_RUNTIME_SIZE_VAL) {
+                return MemoryDesc::UNDEFINED_SIZE;
+            }
+            if (h > 0) {
+                totalSize = alignHandleOffset(totalSize);
+            }
+            totalSize += handleSize;
+        }
+        return totalSize;
+    }
 
     size_t size = desc.get_size();
     if (size == DNNL_RUNTIME_SIZE_VAL) {
@@ -230,6 +256,28 @@ size_t DnnlExtensionUtils::getMemSizeForDnnlDesc(const dnnl::memory::desc& desc)
     }
 
     return size;
+}
+
+std::vector<size_t> DnnlExtensionUtils::getHandleOffsetsForDnnlDesc(const dnnl::memory::desc& desc) {
+    const int numHandles = desc.get_num_handles();
+    if (numHandles <= 1) {
+        return {0};
+    }
+
+    std::vector<size_t> offsets;
+    offsets.reserve(static_cast<size_t>(numHandles));
+    size_t offset = 0;
+    for (int h = 0; h < numHandles; ++h) {
+        if (h > 0) {
+            offset = alignHandleOffset(offset);
+        }
+        offsets.push_back(offset);
+        const size_t handleSize = desc.get_size(h);
+        OPENVINO_ASSERT(handleSize != DNNL_RUNTIME_SIZE_VAL,
+                        "Unexpected runtime handle size for multi-handle dnnl memory desc");
+        offset += handleSize;
+    }
+    return offsets;
 }
 
 std::shared_ptr<DnnlBlockedMemoryDesc> DnnlExtensionUtils::makeUndefinedDesc(const memory::desc& desc,

@@ -73,6 +73,7 @@ public:
 
     static std::shared_ptr<DnnlBlockedMemoryDesc> makeUndefinedDesc(const dnnl::memory::desc& desc, const Shape& shape);
     static size_t getMemSizeForDnnlDesc(const dnnl::memory::desc& desc);
+    static std::vector<size_t> getHandleOffsetsForDnnlDesc(const dnnl::memory::desc& desc);
 
     static std::shared_ptr<DnnlMemoryDesc> query_md(const const_dnnl_primitive_desc_t& pd,
                                                     const dnnl::query& what,

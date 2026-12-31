@@ -112,6 +112,33 @@ void transferData(const IMemory& src, const IMemory& dst, bool ftz, bool bf16sat
     setSubnormalsToZeroAndbf16Saturation(memData, dst.getSize() / sizeof(float), ftz, bf16saturation);
 }
 
+void setDnnlMemoryHandles(dnnl::memory& prim, const dnnl::memory::desc& desc, void* basePtr) {
+    const int numHandles = desc.get_num_handles();
+    if (numHandles <= 1) {
+        prim.set_data_handle(basePtr);
+        return;
+    }
+    if (basePtr == nullptr) {
+        for (int h = 0; h < numHandles; ++h) {
+            prim.set_data_handle(nullptr, h);
+        }
+        return;
+    }
+    const auto offsets = DnnlExtensionUtils::getHandleOffsetsForDnnlDesc(desc);
+    auto* bytePtr = static_cast<uint8_t*>(basePtr);
+    for (int h = 0; h < numHandles; ++h) {
+        prim.set_data_handle(bytePtr + offsets[h], h);
+    }
+}
+
+dnnl::memory createEmptyDnnlMemory(const dnnl::memory::desc& desc, const dnnl::engine& eng) {
+    const int numHandles = desc.get_num_handles();
+    if (numHandles <= 1) {
+        return {desc, eng, DNNL_MEMORY_NONE};
+    }
+    return {desc, eng, std::vector<void*>(static_cast<size_t>(numHandles), DNNL_MEMORY_NONE)};
+}
+
 }  // namespace
 
 Memory::Memory(dnnl::engine eng, MemoryDescPtr desc, const void* data, bool pads_zeroing)
@@ -194,7 +221,7 @@ void Memory::redefineDesc(MemoryDescPtr desc) {
 void Memory::update() {
     if (dnnlMemHandle.isInit()) {
         auto prim = dnnlMemHandle.getPrim();
-        prim.set_data_handle(m_blockHandle->getRawPtr());
+        setDnnlMemoryHandles(prim, prim.get_desc(), m_blockHandle->getRawPtr());
     }
 }
 
@@ -220,12 +247,13 @@ dnnl::memory Memory::DnnlMemPrimHandle::getPrim() const {
         // Equivalent of constructor memory(const primitive_desc &desc, void *hdl)
         // but with ability to skip pads zeroing.
         auto desc = MemoryDescUtils::convertToDnnlMemoryDesc(m_memObjPtr->getDescPtr());
-        m_prim = dnnl::memory(desc->getDnnlDesc(), m_memObjPtr->getEngine(), DNNL_MEMORY_NONE);
+        const auto& dnnlDesc = desc->getDnnlDesc();
+        m_prim = createEmptyDnnlMemory(dnnlDesc, m_memObjPtr->getEngine());
         //
         // ========================
         auto* data = m_memObjPtr->getDataNoThrow();
         if (data != nullptr) {
-            m_prim.set_data_handle(data);
+            setDnnlMemoryHandles(m_prim, dnnlDesc, data);
         }
     }
     return m_prim;
@@ -462,8 +490,8 @@ StaticMemory::StaticMemory(dnnl::engine eng, MemoryDescPtr desc, const void* dat
             // dnnl memory created using an empty memory_desc is not empty, so use a default constructor
             m_prim = dnnl::memory();
         } else {
-            m_prim = dnnl::memory(memory_desc, m_eng, DNNL_MEMORY_NONE);
-            m_prim.set_data_handle(m_pMemBlock->getRawPtr());
+            m_prim = createEmptyDnnlMemory(memory_desc, m_eng);
+            setDnnlMemoryHandles(m_prim, memory_desc, m_pMemBlock->getRawPtr());
         }
     } catch (const std::exception& exc) {
         dnnlErrorCtx = exc.what();
@@ -623,7 +651,10 @@ bool mbind_move(const dnnl::memory& mem, int numaNodeID) {
 
     void* data = mem.get_data_handle();
     auto desc = mem.get_desc();
-    auto size = desc.get_size();
+    auto size = DnnlExtensionUtils::getMemSizeForDnnlDesc(desc);
+    if (size == MemoryDesc::UNDEFINED_SIZE) {
+        return false;
+    }
     return mbind_move(data, size, numaNodeID);
 }
 

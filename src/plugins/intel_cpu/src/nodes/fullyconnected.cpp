@@ -601,7 +601,9 @@ const std::vector<impl_desc_type>& FullyConnected::getDefaultImplPriority() {
 // @todo Should be moved to the transformations / optimization stages?
 static bool useSparseWeightsDecompression(const NodePtr& weightsInput,
                                           const ov::element::Type inputType,
-                                          const float sparseWeiDecompressionRate) {
+                                          const float sparseWeiDecompressionRate,
+                                          size_t& nnzCount) {
+    nnzCount = 0;
     const auto minSparseRate = sparseWeiDecompressionRate;
 
     if (minSparseRate == 1.F) {
@@ -639,12 +641,8 @@ static bool useSparseWeightsDecompression(const NodePtr& weightsInput,
         }
     }
 
-    DEBUG_LOG("elementsCount = ",
-              elementsCount,
-              ", zerosCount = ",
-              zerosCount,
-              ", nnzCount = ",
-              elementsCount - zerosCount);
+    nnzCount = elementsCount - zerosCount;
+    DEBUG_LOG("elementsCount = ", elementsCount, ", zerosCount = ", zerosCount, ", nnzCount = ", nnzCount);
 
     auto sparseRate = (elementsCount > 0) ? (static_cast<float>(zerosCount) / static_cast<float>(elementsCount)) : 0.0F;
 
@@ -655,13 +653,18 @@ static bool useSparseWeightsDecompression(const NodePtr& weightsInput,
               "%, use sparse weights = ",
               sparseRate >= minSparseRate);
 
-    return sparseRate >= minSparseRate;
+    if (sparseRate >= minSparseRate) {
+        return true;
+    }
+    nnzCount = 0;
+    return false;
 }
 
 void FullyConnected::initSupportedPrimitiveDescriptors() {
     attrs.sparseWeights = useSparseWeightsDecompression(getParentEdgeAt(WEIGHTS)->getParent(),
                                                         getOriginalInputPrecisionAtPort(DATA),
-                                                        context->getConfig().fcSparseWeiDecompressionRate);
+                                                        context->getConfig().fcSparseWeiDecompressionRate,
+                                                        attrs.sparseWeightsNnz);
     attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
     attrs.modelType = context->getConfig().modelType;
 
